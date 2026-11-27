@@ -1,0 +1,23 @@
+# Secrets and local environment files (NEVER commit to GitHub)
+.env
+.env.*
+!.env.example
+
+# Local databases and cache
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
