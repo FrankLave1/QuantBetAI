@@ -17,6 +17,23 @@ A local, mobile-first web platform for sports statistical analysis (**Football**
 
 ---
 
+
+
+
+
+## Screenshots
+
+### Monte Carlo Match Predictions & EV+ Gold Odds
+<img width="2558" height="1438" alt="Screenshot 2026-11-27 145107" src="https://github.com/user-attachments/assets/037d7f34-389e-44d3-937e-740e92bec60c" />
+
+### Tactical Card Risk & Referee Impact
+<img width="1262" height="1306" alt="Screenshot 2026-11-27 145203" src="https://github.com/user-attachments/assets/ad584ab6-dcdd-42a7-8435-816ed932fd44" />
+
+### Goalscorer Modeling & Player Streaks
+<img width="1236" height="1317" alt="Screenshot 2026-11-27 145212" src="https://github.com/user-attachments/assets/85141490-c017-4e46-9f1a-e058fcaed2c5" />
+
+---
+
 ## Requirements
 
 * **Python 3.10+** (3.11 or 3.12 recommended)
