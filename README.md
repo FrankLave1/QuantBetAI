@@ -28,5 +28,61 @@ A local, mobile-first web platform for sports statistical analysis (**Football**
 
 1. **Clone the repository:**
    ```bash
-   git clone [https://github.com/YOUR-USERNAME/QuantBet.git](https://github.com/YOUR-USERNAME/QuantBet.git)
-   cd QuantBet
+   git clone [https://github.com/FrankLave1/QuantBetAI.git](https://github.com/FrankLave1/QuantBetAI.git)
+   cd QuantBetAI
+2. **(Recommended) Create and activate a virtual environment:**
+   * **Windows (PowerShell):**
+     ```powershell
+     python -m venv venv
+     .\venv\Scripts\Activate.ps1
+     ```
+   * **Linux / macOS:**
+     ```bash
+     python3 -m venv venv
+     source venv/bin/activate
+     ```
+
+3. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Configure environment variables (Optional):**
+   * The app works out of the box **with no API key required** using public ESPN feeds.
+   * For full-season historical splits across Serie A, Premier League, La Liga, Ligue 1, and Champions League, you can get a free API token from [Football-Data.org](https://www.football-data.org/client/register), copy the template file:
+     ```bash
+     cp .env.example .env
+     ```
+     and add your token to `.env`:
+     ```env
+     FOOTBALL_DATA_TOKEN=your_personal_token_here
+     ```
+
+---
+
+## Usage
+
+1. **Start the local server:**
+   ```bash
+   python -m uvicorn server:app --host 0.0.0.0 --port 8000
+   ```
+   *(or run `python server.py`)*
+
+2. **Open the web interface:**
+   * **On your computer:** open `http://localhost:8000`
+   * **On your smartphone (same Wi-Fi network):** open `http://<YOUR-PC-LOCAL-IP>:8000`
+
+3. **Caching & Rate-Limit Protection:**
+   * On first launch, a local SQLite database (`quantbet.db`) is created automatically with built-in caching and a 65-second manual sync cooldown to prevent HTTP 429 rate limits.
+   * Opening a match's **Cards / Scorers / Delays** tabs for the first time takes 2–3 seconds to fetch match boxscores; subsequent views load instantly from cache.
+
+---
+
+## Security & Privacy
+
+* Never hardcode API keys into `server.py`. Always store them in your local `.env` file, which is excluded from version control via `.gitignore`.
+* The local SQLite database (`quantbet.db`) is generated at runtime and ignored by Git.
+
+## Disclaimer
+
+This project is built strictly for educational, informational, and personal statistical analysis purposes. Mathematical models and simulations do not guarantee financial returns. Please gamble responsibly (18+).
