@@ -1,32 +1,49 @@
+import os
 import re
 import json
 import time
 import math
 import sqlite3
 import unicodedata
-import requests
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+
+import requests
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 
 try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
+
+try:
     from curl_cffi import requests as cffi_requests
 except ImportError:
     cffi_requests = None
 
-app = FastAPI()
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = str(BASE_DIR / "quantbet.db")
+INDEX_PATH = str(BASE_DIR / "index.html")
+
+app = FastAPI(title="QuantBet AI")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# --- TOKEN FOOTBALL-DATA.ORG ---
-FOOTBALL_DATA_TOKEN = "INCOLLA_QUI_IL_TUO_TOKEN_FOOTBALL-DATA.ORG"  # https://www.football-data.org/client/register
+# Token opzionale caricato esclusivamente da variabile d'ambiente (.env)
+FOOTBALL_DATA_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "").strip()
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
     "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
 }
+
+SOFA_IMPERSONATE = "chrome"
+SOFA_COOKIES = {}
+SOFA_BLOCKED_UNTIL = 0
 
 FD_LEAGUES = {
     "SA": (135, "Serie A"),
@@ -45,7 +62,15 @@ ESPN_SOCCER_SLUGS = {
     3: "uefa.europa",
 }
 
-# Media gialli di riferimento per competizione (baseline per calcolare l'impatto arbitrale)
+LEAGUE_NAMES = {
+    135: "Serie A",
+    39: "Premier League",
+    140: "Liga",
+    61: "Ligue 1",
+    2: "Champions",
+    3: "Europa League",
+}
+
 LEAGUE_AVG_YELLOWS = {
     135: 4.35,  # Serie A
     39: 3.95,   # Premier League
@@ -55,7 +80,6 @@ LEAGUE_AVG_YELLOWS = {
     3: 4.45,    # Europa League
 }
 
-# Archivio di backup arbitri UEFA / Top 5 (usato se Sofascore non restituisce i dettagli)
 REFEREE_DB = {
     "daniele orsato": {"overall": 4.65, "uefa": 4.35, "dom": 4.80},
     "maurizio mariani": {"overall": 4.75, "uefa": 4.40, "dom": 4.85},
@@ -113,7 +137,6 @@ TEAM_ALIASES = {
     "rb leipzig": "rb leipzig", "leipzig": "rb leipzig", "frankfurt": "eintracht frankfurt",
     "c palace": "crystal palace", "nottm forest": "nottingham forest", "real sociedad": "real sociedad",
     "betis": "real betis", "marseille": "olympique marseille", "lyon": "olympique lyonnais",
-    # Extra-Top 5 Champions / Europa League
     "shakhtar": "shakhtar donetsk", "shakthar": "shakhtar donetsk", "shaktar": "shakhtar donetsk",
     "shakhtar donetsk": "shakhtar donetsk",
     "slavia praha": "slavia prague", "sparta praha": "sparta prague",
@@ -194,7 +217,7 @@ SYNC_COOLDOWN = 65
 
 # --- 1. DATABASE & HELPERS ---
 def init_db():
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("""
         CREATE TABLE IF NOT EXISTS v2_football_history (
@@ -241,7 +264,7 @@ def init_db():
 
 
 def cache_get(key: str, ttl_sec: int):
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     row = conn.execute("SELECT updated_at, payload FROM v2_cache WHERE cache_key = ?", (key,)).fetchone()
     conn.close()
     if row and (time.time() - row[0]) < ttl_sec:
@@ -253,7 +276,7 @@ def cache_get(key: str, ttl_sec: int):
 
 
 def cache_set(key: str, data):
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     conn.execute(
         "INSERT OR REPLACE INTO v2_cache (cache_key, updated_at, payload) VALUES (?, ?, ?)",
         (key, time.time(), json.dumps(data)),
@@ -269,12 +292,8 @@ def _to_float(val) -> float:
         return 0.0
 
 
-SOFA_IMPERSONATE = "chrome"
-SOFA_COOKIES = {}
-SOFA_BLOCKED_UNTIL = 0
-
 def sofascore_get(path: str, timeout: int = 8):
-    """Interroga api.sofascore.com con circuit-breaker: se Cloudflare blocca (403), evita lag per 30 minuti."""
+    """Interroga api.sofascore.com con circuit-breaker: se Cloudflare blocca (403), evita rallentamenti per 30 min."""
     global SOFA_IMPERSONATE, SOFA_COOKIES, SOFA_BLOCKED_UNTIL
     if cffi_requests is None or time.time() < SOFA_BLOCKED_UNTIL:
         return None
@@ -287,14 +306,20 @@ def sofascore_get(path: str, timeout: int = 8):
         "Origin": "https://www.sofascore.com",
     }
     try:
-        r = cffi_requests.get(url, impersonate=SOFA_IMPERSONATE, headers=clean_headers, cookies=SOFA_COOKIES or None, timeout=timeout)
+        r = cffi_requests.get(
+            url,
+            impersonate=SOFA_IMPERSONATE,
+            headers=clean_headers,
+            cookies=SOFA_COOKIES or None,
+            timeout=timeout,
+        )
         if r.status_code == 200:
             return r.json()
         if r.status_code == 404:
             return None
         if r.status_code == 403:
             SOFA_BLOCKED_UNTIL = time.time() + 1800
-            print("[Sofascore] Bloccato da Cloudflare (HTTP 403): messo in pausa 30 min per evitare rallentamenti.")
+            print("[Sofascore] Bloccato da Cloudflare (HTTP 403): pausa automatica 30 min.")
     except Exception as e:
         print(f"[Sofascore] Errore {path}: {e}")
     return None
@@ -361,7 +386,57 @@ def infer_zone_from_raw(pos_raw: str, role: str):
     return None
 
 
-# --- 2. SYNC CALCIO (ANTI-429 + ID DIRETTI EUROPA LEAGUE + ARBITRO FD) ---
+# --- 2. SYNC CALCIO (CON O SENZA FOOTBALL-DATA TOKEN) ---
+def _sync_espn_league(cursor, league_id: int, slug: str, league_name: str):
+    """Sincronizza partite e storico da ESPN pubblico (zero API key richiesta)."""
+    tot_h, tot_u = 0, 0
+    try:
+        r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard", headers=HEADERS, timeout=10)
+        if r.status_code != 200:
+            return 0, 0
+        events = r.json().get("events") or []
+        cursor.execute("DELETE FROM v2_football_upcoming WHERE league_id = ?", (league_id,))
+        for ev in events:
+            comp = (ev.get("competitions") or [{}])[0]
+            comps = comp.get("competitors") or []
+            if len(comps) < 2:
+                continue
+            home = next((t for t in comps if t.get("homeAway") == "home"), comps[0])
+            away = next((t for t in comps if t.get("homeAway") == "away"), comps[1])
+            h_nm = home["team"].get("shortDisplayName") or home["team"].get("displayName", "Home")
+            a_nm = away["team"].get("shortDisplayName") or away["team"].get("displayName", "Away")
+            st_type = (comp.get("status") or {}).get("type") or {}
+            state = st_type.get("state", "pre")
+
+            if state == "post":
+                cursor.execute(
+                    "INSERT OR IGNORE INTO v2_football_history VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (str(ev["id"]), league_id, ev["date"], h_nm, a_nm, int(_to_float(home.get("score"))), int(_to_float(away.get("score")))),
+                )
+                tot_h += 1
+            else:
+                try:
+                    md = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+                    lbl = "LIVE" if state == "in" else md.astimezone().strftime("%d/%m %H:%M")
+                except Exception:
+                    lbl = st_type.get("shortDetail", "In programma")
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO v2_football_upcoming
+                    (fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id, espn_event_id, espn_home_id, espn_away_id, referee_name)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, '')
+                    """,
+                    (
+                        str(ev["id"]), league_id, league_name, ev["date"], h_nm, a_nm, lbl,
+                        str(ev["id"]), str(home["team"].get("id") or ""), str(away["team"].get("id") or ""),
+                    ),
+                )
+                tot_u += 1
+    except Exception as e:
+        print(f"[!] Errore ESPN sync {slug}: {e}")
+    return tot_h, tot_u
+
+
 def sync_football_data(force: bool = False):
     global LAST_SYNC_TS
     now_ts = time.time()
@@ -370,15 +445,14 @@ def sync_football_data(force: bool = False):
 
     LAST_SYNC_TS = now_ts
     print(f"[{datetime.now().strftime('%H:%M:%S')}] Avvio sync Calcio...")
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
 
     now_utc = datetime.now(timezone.utc)
     limit_utc = now_utc + timedelta(days=10)
     tot_hist, tot_up = 0, 0
 
-    has_token = FOOTBALL_DATA_TOKEN and "INCOLLA_QUI" not in FOOTBALL_DATA_TOKEN
-    if has_token:
+    if FOOTBALL_DATA_TOKEN:
         fd_headers = {"X-Auth-Token": FOOTBALL_DATA_TOKEN}
         for code, (league_id, league_name) in FD_LEAGUES.items():
             try:
@@ -431,38 +505,17 @@ def sync_football_data(force: bool = False):
                             tot_up += 1
             except Exception as e:
                 print(f"[!] Errore sync {code}: {e}")
+    else:
+        print("[i] Modalità senza API key: sincronizzazione campionati via feed pubblici ESPN.")
+        for lid in (135, 39, 140, 61, 2):
+            h_cnt, u_cnt = _sync_espn_league(c, lid, ESPN_SOCCER_SLUGS[lid], LEAGUE_NAMES[lid])
+            tot_hist += h_cnt
+            tot_up += u_cnt
 
-    # Europa League via ESPN (salva ID squadre e ID evento ESPN esatti)
-    try:
-        r_uel = requests.get("https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.europa/scoreboard", headers=HEADERS, timeout=10)
-        if r_uel.status_code == 200:
-            c.execute("DELETE FROM v2_football_upcoming WHERE league_id = 3")
-            for ev in r_uel.json().get("events", []):
-                comp = ev["competitions"][0]
-                home = next(t for t in comp["competitors"] if t["homeAway"] == "home")
-                away = next(t for t in comp["competitors"] if t["homeAway"] == "away")
-                h_nm = home["team"].get("shortDisplayName") or home["team"].get("displayName", "Home")
-                a_nm = away["team"].get("shortDisplayName") or away["team"].get("displayName", "Away")
-                if comp["status"]["type"]["state"] == "post":
-                    c.execute(
-                        "INSERT OR IGNORE INTO v2_football_history VALUES (?, 3, ?, ?, ?, ?, ?)",
-                        (str(ev["id"]), ev["date"], h_nm, a_nm, int(_to_float(home.get("score"))), int(_to_float(away.get("score")))),
-                    )
-                    tot_hist += 1
-                    continue
-                md = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
-                lbl = "LIVE" if comp["status"]["type"]["state"] == "in" else md.astimezone().strftime("%d/%m %H:%M")
-                c.execute(
-                    """
-                    INSERT OR REPLACE INTO v2_football_upcoming
-                    (fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id, espn_event_id, espn_home_id, espn_away_id, referee_name)
-                    VALUES (?, 3, 'Europa League', ?, ?, ?, ?, 0, 0, ?, ?, ?, '')
-                    """,
-                    (str(ev["id"]), ev["date"], h_nm, a_nm, lbl, str(ev["id"]), str(home["team"].get("id") or ""), str(away["team"].get("id") or "")),
-                )
-                tot_up += 1
-    except Exception as e:
-        print(f"[!] Errore Europa League sync: {e}")
+    # Europa League sempre via ESPN
+    uel_h, uel_u = _sync_espn_league(c, 3, "uefa.europa", "Europa League")
+    tot_hist += uel_h
+    tot_up += uel_u
 
     conn.commit()
     conn.close()
@@ -525,77 +578,7 @@ def get_venue_splits(conn, team: str, venue: str, tiers: dict):
     return {k: summarize(v, is_h) for k, v in buckets.items()}
 
 
-# --- 4. SOFASCORE: EVENTO, ARBITRO (MEDIA GENERALE + COMPETIZIONE), STATS GIOCATORI & EX ---
-def find_sofascore_event(match_date_iso: str, home_name: str, away_name: str):
-    """Trova il match su Sofascore (calendario leggero + fallback ricerca diretta)."""
-    try:
-        dt = datetime.fromisoformat(match_date_iso.replace("Z", "+00:00"))
-        dates_to_check = list(dict.fromkeys([dt.astimezone().strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d")]))
-    except Exception:
-        dates_to_check = [datetime.now().strftime("%Y-%m-%d")]
-
-    for d_str in dates_to_check:
-        ck = f"sofa_sched_v8_{d_str}"
-        events = cache_get(ck, 7200)
-        if events is None:
-            data = sofascore_get(f"/sport/football/scheduled-events/{d_str}", timeout=12)
-            raw_evs = (data or {}).get("events") or []
-            events = [
-                {
-                    "event_id": ev.get("id"),
-                    "h_name": (ev.get("homeTeam") or {}).get("name", ""),
-                    "h_short": (ev.get("homeTeam") or {}).get("shortName", ""),
-                    "home_id": (ev.get("homeTeam") or {}).get("id"),
-                    "a_name": (ev.get("awayTeam") or {}).get("name", ""),
-                    "a_short": (ev.get("awayTeam") or {}).get("shortName", ""),
-                    "away_id": (ev.get("awayTeam") or {}).get("id"),
-                    "ut_id": ((ev.get("tournament") or {}).get("uniqueTournament") or {}).get("id"),
-                    "season_id": (ev.get("season") or {}).get("id"),
-                    "tournament_name": (ev.get("tournament") or {}).get("name", ""),
-                }
-                for ev in raw_evs
-            ]
-            if events:
-                cache_set(ck, events)
-
-        for ev in (events or []):
-            if (teams_match(home_name, ev["h_name"]) or teams_match(home_name, ev["h_short"])) and (
-                teams_match(away_name, ev["a_name"]) or teams_match(away_name, ev["a_short"])
-            ):
-                print(f"[Sofascore] Match trovato: {ev['h_name']} vs {ev['a_name']} (ID {ev['event_id']})")
-                return ev
-
-    # Fallback: ricerca diretta se non trovato nel calendario del giorno
-    sr = sofascore_get(f"/search/all?q={requests.utils.quote(home_name + ' ' + away_name)}", timeout=8)
-    for res in ((sr or {}).get("results") or []):
-        if res.get("type") == "event":
-            ev = res.get("entity") or {}
-            ht, at = ev.get("homeTeam") or {}, ev.get("awayTeam") or {}
-            if teams_match(home_name, ht.get("name", "")) and teams_match(away_name, at.get("name", "")):
-                return {
-                    "event_id": ev.get("id"),
-                    "home_id": ht.get("id"),
-                    "away_id": at.get("id"),
-                    "ut_id": ((ev.get("tournament") or {}).get("uniqueTournament") or {}).get("id"),
-                    "season_id": (ev.get("season") or {}).get("id"),
-                    "tournament_name": (ev.get("tournament") or {}).get("name", ""),
-                }
-
-    print(f"[Sofascore] Match non trovato: {home_name} vs {away_name}")
-    return None
-
-
-def _count_event_yellows_sofa(ev_id: int):
-    """Conta i gialli reali estratti da una partita arbitrata su Sofascore (/incidents)."""
-    data = sofascore_get(f"/event/{ev_id}/incidents", timeout=6)
-    if not data:
-        return None
-    yc = 0
-    for inc in (data.get("incidents") or []):
-        if inc.get("incidentType") == "card" and inc.get("incidentClass") in ("yellow", "yellowRed"):
-            yc += 1
-    return yc
-
+# --- 4. ARBITRI (API APERTE + SOFASCORE + ARCHIVIO) & EX ---
 def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, home_name: str, away_name: str, espn_event_id: str):
     """Cerca l'arbitro ufficiale su API senza blocchi Cloudflare (Football-Data singolo match + ESPN)."""
     ck = f"open_ref_v9_{fixture_id}"
@@ -605,8 +588,7 @@ def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, ho
 
     ref_name = ""
 
-    # 1) Football-Data.org singolo match (spesso ha l'arbitro anche se la lista generale non lo include)
-    if league_id != 3 and FOOTBALL_DATA_TOKEN and "INCOLLA_QUI" not in FOOTBALL_DATA_TOKEN:
+    if league_id != 3 and FOOTBALL_DATA_TOKEN and fixture_id.isdigit():
         try:
             r = requests.get(
                 f"https://api.football-data.org/v4/matches/{fixture_id}",
@@ -621,7 +603,6 @@ def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, ho
         except Exception:
             pass
 
-    # 2) ESPN scoreboard + summary (copre anche Europa League e tutte le altre leghe)
     if not ref_name:
         slug = ESPN_SOCCER_SLUGS.get(league_id, "uefa.europa")
         ev_id = espn_event_id
@@ -663,8 +644,59 @@ def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, ho
     return ref_name
 
 
+def find_sofascore_event(match_date_iso: str, home_name: str, away_name: str):
+    if time.time() < SOFA_BLOCKED_UNTIL:
+        return None
+    try:
+        dt = datetime.fromisoformat(match_date_iso.replace("Z", "+00:00"))
+        dates_to_check = list(dict.fromkeys([dt.astimezone().strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d")]))
+    except Exception:
+        dates_to_check = [datetime.now().strftime("%Y-%m-%d")]
+
+    for d_str in dates_to_check:
+        ck = f"sofa_sched_v9_{d_str}"
+        events = cache_get(ck, 7200)
+        if events is None:
+            data = sofascore_get(f"/sport/football/scheduled-events/{d_str}", timeout=10)
+            raw_evs = (data or {}).get("events") or []
+            events = [
+                {
+                    "event_id": ev.get("id"),
+                    "h_name": (ev.get("homeTeam") or {}).get("name", ""),
+                    "h_short": (ev.get("homeTeam") or {}).get("shortName", ""),
+                    "home_id": (ev.get("homeTeam") or {}).get("id"),
+                    "a_name": (ev.get("awayTeam") or {}).get("name", ""),
+                    "a_short": (ev.get("awayTeam") or {}).get("shortName", ""),
+                    "away_id": (ev.get("awayTeam") or {}).get("id"),
+                    "ut_id": ((ev.get("tournament") or {}).get("uniqueTournament") or {}).get("id"),
+                    "season_id": (ev.get("season") or {}).get("id"),
+                    "tournament_name": (ev.get("tournament") or {}).get("name", ""),
+                }
+                for ev in raw_evs
+            ]
+            if events:
+                cache_set(ck, events)
+
+        for ev in (events or []):
+            if (teams_match(home_name, ev["h_name"]) or teams_match(home_name, ev["h_short"])) and (
+                teams_match(away_name, ev["a_name"]) or teams_match(away_name, ev["a_short"])
+            ):
+                return ev
+    return None
+
+
+def _count_event_yellows_sofa(ev_id: int):
+    data = sofascore_get(f"/event/{ev_id}/incidents", timeout=6)
+    if not data:
+        return None
+    yc = 0
+    for inc in (data.get("incidents") or []):
+        if inc.get("incidentType") == "card" and inc.get("incidentClass") in ("yellow", "yellowRed"):
+            yc += 1
+    return yc
+
+
 def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_name: str, espn_event_id: str):
-    """Recupera arbitro, media gialli generale e media gialli reale nella competizione da Sofascore."""
     base_avg = LEAGUE_AVG_YELLOWS.get(league_id, 4.30)
     ref_name = (fd_ref_name or "").strip()
     ref_id = None
@@ -674,9 +706,8 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
     comp_games = 0
     source = "Media Competizione"
 
-    # 1) Sofascore evento -> dati arbitro + media generale
     if sofa_ev and sofa_ev.get("event_id"):
-        ck_ev = f"sofa_ev_detail_v8_{sofa_ev['event_id']}"
+        ck_ev = f"sofa_ev_detail_v9_{sofa_ev['event_id']}"
         ev_data = cache_get(ck_ev, 7200)
         if ev_data is None:
             ev_data = sofascore_get(f"/event/{sofa_ev['event_id']}", timeout=8)
@@ -689,22 +720,18 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
             ref_id = ref.get("id")
             g = int(ref.get("games") or 0)
             yc = int(ref.get("yellowCards") or 0)
-
             if g == 0 and ref_id:
                 rdata = sofascore_get(f"/referee/{ref_id}", timeout=6)
                 robj = (rdata or {}).get("referee") or {}
                 g = int(robj.get("games") or 0)
                 yc = int(robj.get("yellowCards") or 0)
-
             if g > 0:
                 overall_avg = round(yc / g, 2)
                 overall_games = g
                 source = "Sofascore Live"
-            print(f"[Sofascore] Arbitro: {ref_name} | Gen: {overall_avg} gialli/g ({g} gare)")
 
-        # 2) Media gialli dell'arbitro nella COMPETIZIONE specifica (ultime gare dirette nello stesso torneo)
         if ref_id and sofa_ev.get("ut_id"):
-            ck_rc = f"sofa_ref_comp_v8_{ref_id}_{sofa_ev['ut_id']}"
+            ck_rc = f"sofa_ref_comp_v9_{ref_id}_{sofa_ev['ut_id']}"
             rc_cached = cache_get(ck_rc, 86400 * 7)
             if rc_cached is not None:
                 comp_avg = rc_cached.get("comp_avg")
@@ -720,7 +747,6 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
                             ut_ids_matched.append(e["id"])
                     if len(ut_ids_matched) >= 6:
                         break
-
                 if ut_ids_matched:
                     cards_list = []
                     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -732,22 +758,8 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
                     if cards_list:
                         comp_avg = round(sum(cards_list) / len(cards_list), 2)
                         comp_games = len(cards_list)
-                        print(f"[Sofascore] Arbitro {ref_name} in {league_name}: {comp_avg} gialli/g ({comp_games} gare)")
                 cache_set(ck_rc, {"comp_avg": comp_avg, "comp_games": comp_games})
 
-    # 3) Fallback ESPN summary se Sofascore non aveva l'arbitro
-    if not ref_name and espn_event_id:
-        slug = ESPN_SOCCER_SLUGS.get(league_id, "all")
-        try:
-            r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary", params={"event": espn_event_id}, headers=HEADERS, timeout=6)
-            if r.status_code == 200:
-                offs = (r.json().get("gameInfo") or {}).get("officials") or []
-                if offs and offs[0].get("displayName"):
-                    ref_name = offs[0]["displayName"]
-        except Exception:
-            pass
-
-    # 4) Fallback Archivio Arbitri
     if ref_name and (overall_avg is None or comp_avg is None):
         rn = norm_text(ref_name)
         db_hit = REFEREE_DB.get(rn)
@@ -759,7 +771,7 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
         if db_hit:
             if overall_avg is None:
                 overall_avg = db_hit["overall"]
-                source = "Archivio Arbitri (Sofascore/UEFA)"
+                source = "Archivio Arbitri (UEFA/Top 5)"
             if comp_avg is None:
                 comp_avg = db_hit["uefa"] if league_id in (2, 3) else db_hit["dom"]
 
@@ -790,17 +802,14 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
 
 
 def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, sofa_event_id: int = None, side: str = "home"):
-    """Scarica da Sofascore probabili titolari + stats reali (falli fatti/subiti, gialli, tiri, parate)."""
-    if not sofa_team_id:
+    if not sofa_team_id or time.time() < SOFA_BLOCKED_UNTIL:
         return {}, []
-    ck = f"sofa_tstats_v8_{sofa_team_id}_{ut_id}_{season_id}"
+    ck = f"sofa_tstats_v9_{sofa_team_id}_{ut_id}_{season_id}"
     cached = cache_get(ck, 21600)
     if cached is not None:
         return cached["stats_by_name"], cached["lineup_names"]
 
-    lineup_names = []
-    candidate_ids = []
-
+    lineup_names, candidate_ids = [], []
     if sofa_event_id:
         ln = sofascore_get(f"/event/{sofa_event_id}/lineups", timeout=6)
         side_blk = (ln or {}).get(side) or {}
@@ -842,20 +851,12 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
             return None
         apps = int(st.get("appearances") or 1)
         return {
-            "sofa_id": pid,
-            "name": pname,
-            "surname": norm_text(pname.split()[-1]),
-            "role": map_role(ppos),
-            "apps": apps,
-            "starts": int(st.get("matchesStarted") or apps),
-            "goals": int(st.get("goals") or 0),
-            "cards": int(st.get("yellowCards") or 0),
-            "fouls": _to_float(st.get("fouls")),
-            "fouls_drawn": _to_float(st.get("wasFouled")),
-            "shots": _to_float(st.get("totalShots")),
-            "sot": _to_float(st.get("shotsOnTarget")),
-            "saves": _to_float(st.get("saves")),
-            "goals_conceded": _to_float(st.get("goalsConceded")),
+            "sofa_id": pid, "name": pname, "surname": norm_text(pname.split()[-1]), "role": map_role(ppos),
+            "apps": apps, "starts": int(st.get("matchesStarted") or apps),
+            "goals": int(st.get("goals") or 0), "cards": int(st.get("yellowCards") or 0),
+            "fouls": _to_float(st.get("fouls")), "fouls_drawn": _to_float(st.get("wasFouled")),
+            "shots": _to_float(st.get("totalShots")), "sot": _to_float(st.get("shotsOnTarget")),
+            "saves": _to_float(st.get("saves")), "goals_conceded": _to_float(st.get("goalsConceded")),
             "clean_sheets": int(st.get("cleanSheet") or 0),
         }
 
@@ -874,16 +875,17 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
 
 
 def check_player_is_ex(player_name: str, opp_team_name: str, sofa_pid=None) -> bool:
-    """Verifica via Sofascore Transfer History se il giocatore è un ex della squadra avversaria (cache 30 giorni)."""
     p_key = norm_text(player_name)
     o_key = norm_text(opp_team_name)
     if not p_key or not o_key:
         return False
 
-    ck = f"player_past_teams_v8_{p_key}"
+    ck = f"player_past_teams_v9_{p_key}"
     past_teams = cache_get(ck, 86400 * 30)
 
     if past_teams is None:
+        if time.time() < SOFA_BLOCKED_UNTIL:
+            return False
         past_teams = []
         pid = sofa_pid
         if not pid:
@@ -901,12 +903,12 @@ def check_player_is_ex(player_name: str, opp_team_name: str, sofa_pid=None) -> b
                     tn = (tr.get(side_k) or {}).get("name")
                     if tn:
                         past_teams.append(tn)
-        cache_set(ck, list(dict.fromkeys(past_teams)))
+            cache_set(ck, list(dict.fromkeys(past_teams)))
 
     return any(teams_match(t, opp_team_name) for t in (past_teams or []))
 
 
-# --- 5. RICERCA SQUADRE & LOG PARTITA-PER-PARTITA ESPN (INCLUSA EUROPA LEAGUE + PORTIERI) ---
+# --- 5. RICERCA SQUADRE & LOG PARTITA-PER-PARTITA ESPN ---
 def get_espn_teams_for_league(slug: str):
     ck = f"espn_teams_v4_{slug}"
     cached = cache_get(ck, 86400 * 7)
@@ -1048,7 +1050,6 @@ def find_espn_team_sources(team_name: str, league_id: int, known_espn_id: str = 
 
 
 def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
-    """Scarica il tabellino Opta di una singola partita inclusi falli, tiri, gialli e statistiche portiere (cache 7 giorni)."""
     ck = f"espn_box_v6_{event_id}_{team_id}"
     cached = cache_get(ck, 86400 * 7)
     if cached is not None:
@@ -1073,7 +1074,6 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
             return None
 
         data = r.json()
-
         team_ga = 0
         comps = (data.get("header") or {}).get("competitions") or []
         if comps:
@@ -1101,7 +1101,6 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
             if str((r_blk.get("team") or {}).get("id") or "") == str(team_id):
                 target_roster = r_blk.get("roster") or []
                 break
-
         if not target_roster:
             return None
 
@@ -1154,13 +1153,8 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
             tot_f += fc + fs
             tot_sh += sh
             players.append({
-                "pid": pid or norm_text(name),
-                "name": name,
-                "role": role,
-                "pos_raw": pos_raw,
-                "starter": starter,
-                "fc": fc, "fs": fs, "sh": sh, "sot": sot, "yc": yc, "gl": gl,
-                "sv": sv, "ga": ga,
+                "pid": pid or norm_text(name), "name": name, "role": role, "pos_raw": pos_raw,
+                "starter": starter, "fc": fc, "fs": fs, "sh": sh, "sot": sot, "yc": yc, "gl": gl, "sv": sv, "ga": ga,
             })
 
         res = {"event_id": event_id, "slug": slug, "has_fouls": tot_f > 0, "has_shots": tot_sh > 0, "players": players}
@@ -1211,19 +1205,14 @@ def fetch_raw_espn_roster(slug: str, team_id: str):
                 apps = int(st_map.get("appearances") or st_map.get("gamesPlayed") or 0)
                 starts = int(st_map.get("starts") or apps)
                 players.append({
-                    "pid": str(a.get("id") or norm_text(name)),
-                    "name": name,
-                    "role": role,
-                    "pos_raw": pos_raw,
+                    "pid": str(a.get("id") or norm_text(name)), "name": name, "role": role, "pos_raw": pos_raw,
                     "apps": apps, "starts": starts,
                     "goals": int(st_map.get("totalGoals") or 0),
-                    "shots": st_map.get("totalShots", 0.0),
-                    "sot": st_map.get("shotsOnTarget", 0.0),
+                    "shots": st_map.get("totalShots", 0.0), "sot": st_map.get("shotsOnTarget", 0.0),
                     "fouls": st_map.get("foulsCommitted") or st_map.get("fouls") or 0.0,
                     "fouls_drawn": st_map.get("foulsSuffered") or st_map.get("fouled") or 0.0,
                     "cards": int(st_map.get("yellowCards") or 0),
-                    "saves": st_map.get("saves", 0.0),
-                    "goals_conceded": st_map.get("goalsConceded", 0.0),
+                    "saves": st_map.get("saves", 0.0), "goals_conceded": st_map.get("goalsConceded", 0.0),
                 })
         if players:
             cache_set(ck, players)
@@ -1233,11 +1222,10 @@ def fetch_raw_espn_roster(slug: str, team_id: str):
 
 
 def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str = "", sofa_ev: dict = None, side: str = "home"):
-    """Motore unificato ESPN Boxscore Opta + Sofascore Enrichment."""
     tid, slugs = find_espn_team_sources(team_name, league_id, known_espn_id)
     sofa_tid = (sofa_ev or {}).get(f"{side}_id") if sofa_ev else None
 
-    ck = f"team_logs_v8_{tid or norm_text(team_name)}_{league_id}_{sofa_tid or 0}"
+    ck = f"team_logs_v9_{tid or norm_text(team_name)}_{league_id}_{sofa_tid or 0}"
     cached = cache_get(ck, 21600)
     if cached is not None:
         return cached["players"], cached["source_lbl"], cached["sofa_lineup"]
@@ -1346,15 +1334,10 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
                 break
 
     tracked_f = sum(1 for b in boxscores if b["has_fouls"])
-    sofa_lineup = []
-    used_sofa = False
+    sofa_lineup, used_sofa = [], False
     if sofa_tid and (league_id == 3 or tracked_f < 2 or len(p_map) < 8):
         sofa_stats, sofa_lineup = fetch_sofascore_team_stats(
-            sofa_tid,
-            sofa_ev.get("ut_id"),
-            sofa_ev.get("season_id"),
-            sofa_ev.get("event_id"),
-            side,
+            sofa_tid, sofa_ev.get("ut_id"), sofa_ev.get("season_id"), sofa_ev.get("event_id"), side,
         )
         if sofa_stats:
             used_sofa = True
@@ -1420,16 +1403,9 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
         rec_sot = sum(g["sot"] for g in recent_5)
 
         out.append({
-            "pid": p["pid"],
-            "sofa_id": p.get("sofa_id"),
-            "name": p["name"],
-            "surname": p["surname"],
-            "role": p["role"],
-            "pos_raw": p["pos_raw"],
-            "apps": apps,
-            "starts": p["starts"],
-            "goals": p["goals"],
-            "cards": p["cards"],
+            "pid": p["pid"], "sofa_id": p.get("sofa_id"), "name": p["name"], "surname": p["surname"],
+            "role": p["role"], "pos_raw": p["pos_raw"], "apps": apps, "starts": p["starts"],
+            "goals": p["goals"], "cards": p["cards"],
             "goals_avg": round(p["goals"] / div, 2),
             "shots_avg": round(p["shots"] / s_div, 2) if p["shots_apps"] > 0 else 0.0,
             "sot_avg": round(p["sot"] / s_div, 2) if p["shots_apps"] > 0 else 0.0,
@@ -1439,12 +1415,8 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
             "saves_avg": round(p["saves"] / div, 2),
             "ga_avg": round(p["goals_conceded"] / div, 2),
             "clean_sheets": p["clean_sheets"],
-            "recent_goals": rec_goals,
-            "recent_sot": round(rec_sot, 1),
-            "recent_games": len(recent_5),
-            "fouls_tracked": p["fouls_apps"] > 0,
-            "data_real": apps > 0,
-            "probable": False,
+            "recent_goals": rec_goals, "recent_sot": round(rec_sot, 1), "recent_games": len(recent_5),
+            "fouls_tracked": p["fouls_apps"] > 0, "data_real": apps > 0, "probable": False,
             "delays": {
                 "card": calc_streak(logs, lambda g: g["yc"] >= 1),
                 "foul2": calc_streak(logs, lambda g: g["fc"] >= 2, "has_fouls"),
@@ -1452,9 +1424,7 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
                 "shot2": calc_streak(logs, lambda g: g["sh"] >= 2, "has_shots"),
                 "sot1": calc_streak(logs, lambda g: g["sot"] >= 1, "has_shots"),
                 "goal": calc_streak(logs, lambda g: g["gl"] >= 1),
-                "log_games": len(logs),
-                "foul_games": p["fouls_apps"],
-                "shot_games": p["shots_apps"],
+                "log_games": len(logs), "foul_games": p["fouls_apps"], "shot_games": p["shots_apps"],
             },
         })
 
@@ -1550,7 +1520,7 @@ def select_probable_xi(roster: list, online_tokens: list, sofa_lineup: list = No
     return xi, False
 
 
-# --- 6. MOTORE TATTICO CARTELLINI (CON PESO ARBITRO), RITARDI & POSSIBILI MARCATORI ---
+# --- 6. MOTORE TATTICO CARTELLINI, MARCATORI & RITARDI ---
 def assign_tactical_slots(starters: list):
     outfield = [dict(p) for p in starters if p["role"] != "P"]
     slot_pools = {
@@ -1588,7 +1558,6 @@ def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, 
         if not opponents:
             return
         pair_count = {}
-
         for p in players:
             priorities = MATCHUP_PRIORITY.get(p["zone"], ["MID_C", "DEF_C", "ATT_C"])
             opp = None
@@ -1626,9 +1595,9 @@ def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, 
 
             ref_txt = ""
             if referee.get("severity") == "SEVERO":
-                ref_txt = f" Arbitro severo ({referee['comp_avg']} gialli/g in coppa/lega) amplifica il rischio."
+                ref_txt = f" Arbitro severo ({referee['comp_avg']} gialli/g) amplifica il rischio."
             elif referee.get("severity") == "PERMISSIVO":
-                ref_txt = f" Arbitro permissivo ({referee['comp_avg']} gialli/g) frena leggermente la soglia gialli."
+                ref_txt = f" Arbitro permissivo ({referee['comp_avg']} gialli/g) frena la soglia gialli."
 
             if not p.get("fouls_tracked") and p["cards"] == 0:
                 note = f"Stima basata su ruolo ({p['tactical_role']}) e pressione gara.{ref_txt}"
@@ -1651,8 +1620,7 @@ def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, 
                 "opponent_name": opp["name"], "opponent_team": opp_team, "opponent_role": opp["tactical_role"],
                 "opponent_fouls_avg": opp["fouls_avg"], "opponent_fouls_drawn_avg": opp["fouls_drawn_avg"],
                 "opponent_cards_avg": opp["cards_avg"], "opponent_shots_avg": opp["shots_avg"],
-                "base_risk_pct": base_risk_pct,
-                "risk_pct": risk_pct, "risk_level": risk_level,
+                "base_risk_pct": base_risk_pct, "risk_pct": risk_pct, "risk_level": risk_level,
                 "fair_odds": fair_odds, "gold_odds": gold_odds,
                 "tactical_note": note, "data_real": bool(p.get("fouls_tracked") or p["cards"] > 0),
             })
@@ -1697,7 +1665,6 @@ def build_scorers_analysis(
 ):
     h_gk = build_goalkeeper_profile(h_xi, home_name, h_ga)
     a_gk = build_goalkeeper_profile(a_xi, away_name, a_ga)
-
     h_out = assign_tactical_slots(h_xi)
     a_out = assign_tactical_slots(a_xi)
 
@@ -1733,7 +1700,6 @@ def build_scorers_analysis(
     def evaluate_side(cands, team_name, opp_team, side, team_xg, opp_ga, opp_tier, opp_gk):
         for p in cands:
             is_ex = ex_map.get((p["name"], side), False)
-
             if p.get("data_real"):
                 shot_xg = 0.27 * p["sot_avg"] + 0.05 * p["shots_avg"]
                 base_lam = 0.58 * p["goals_avg"] + 0.42 * shot_xg
@@ -1762,10 +1728,7 @@ def build_scorers_analysis(
             elif opp_tier == "Big":
                 def_mult *= 0.94
 
-            gk_mult = opp_gk["factor"]
-            ex_mult = 1.08 if is_ex else 1.00
-
-            lam = max(0.06, base_lam * form_mult * def_mult * gk_mult * ex_mult)
+            lam = max(0.06, base_lam * form_mult * def_mult * opp_gk["factor"] * (1.08 if is_ex else 1.00))
             prob_pct = round(min(64.0, max(8.0, (1.0 - math.exp(-lam)) * 100.0)), 1)
             fair_odds = round(100.0 / max(prob_pct, 1.0), 2)
             gold_odds = round(fair_odds * 1.10, 2)
@@ -1793,8 +1756,7 @@ def build_scorers_analysis(
                 "apps": p["apps"], "goals": p["goals"], "goals_avg": p["goals_avg"],
                 "shots_avg": p["shots_avg"], "sot_avg": p["sot_avg"],
                 "recent_goals": rec_g, "recent_games": rec_n, "goal_delay": g_delay,
-                "form_tag": form_tag,
-                "is_ex": is_ex, "ex_team": opp_team if is_ex else "",
+                "form_tag": form_tag, "is_ex": is_ex, "ex_team": opp_team if is_ex else "",
                 "opp_team": opp_team, "opp_tier": opp_tier, "opp_ga": opp_ga,
                 "opp_gk_name": opp_gk["name"], "opp_gk_ga": opp_gk["ga_avg"],
                 "opp_gk_save_pct": opp_gk["save_pct"], "opp_gk_label": opp_gk["rating_label"],
@@ -1871,10 +1833,10 @@ def build_player_delays(home_name: str, away_name: str, h_xi: list, a_xi: list):
     return items[:24]
 
 
-# --- 7. ENDPOINT CALCIO ---
+# --- 7. ENDPOINT API ---
 @app.get("/")
 def serve_frontend():
-    return FileResponse("index.html", headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+    return FileResponse(INDEX_PATH, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/api/sync")
@@ -1883,9 +1845,19 @@ def api_sync():
     return {"status": "ok", **res}
 
 
+@app.get("/api/referees")
+def api_referees():
+    return {
+        "referees": [
+            {"name": k.title(), "overall": v["overall"], "uefa": v["uefa"], "dom": v["dom"]}
+            for k, v in sorted(REFEREE_DB.items())
+        ]
+    }
+
+
 @app.get("/api/football/upcoming")
 def api_football_upcoming():
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     tiers = compute_league_tiers(conn)
     rows = conn.execute(
         "SELECT fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id FROM v2_football_upcoming ORDER BY date ASC"
@@ -1909,15 +1881,6 @@ def api_football_upcoming():
     conn.close()
     return {"matches": matches}
 
-@app.get("/api/referees")
-def api_referees():
-    return {
-        "referees": [
-            {"name": k.title(), "overall": v["overall"], "uefa": v["uefa"], "dom": v["dom"]}
-            for k, v in sorted(REFEREE_DB.items())
-        ]
-    }
-
 
 @app.get("/api/football/match/{fixture_id}/details")
 def api_football_match_details(fixture_id: str):
@@ -1926,7 +1889,7 @@ def api_football_match_details(fixture_id: str):
     if cached is not None:
         return cached
 
-    conn = sqlite3.connect("quantbet.db")
+    conn = sqlite3.connect(DB_PATH)
     row = conn.execute(
         """
         SELECT league_id, league_name, date, home_team, away_team, home_id, away_id,
@@ -1949,16 +1912,16 @@ def api_football_match_details(fixture_id: str):
     a_tier = tiers.get(a_name, "Medie")
     conn.close()
 
-    # Cerca il match su Sofascore (arbitro + stats Europa League + lineups)
-    sofa_ev = find_sofascore_event(dt_iso, h_name, a_name)
     if not fd_ref:
         fd_ref = find_referee_from_open_apis(fixture_id, lid, dt_iso, h_name, a_name, espn_ev_id)
+
+    sofa_ev = find_sofascore_event(dt_iso, h_name, a_name)
     referee = get_referee_profile(lid, lname, sofa_ev, fd_ref, espn_ev_id)
 
     def load_side(team_name, fd_id, known_espn_id, side):
         roster, espn_lbl, sofa_lineup = get_team_player_analytics(team_name, lid, known_espn_id, sofa_ev, side)
 
-        if not roster and fd_id and FOOTBALL_DATA_TOKEN and "INCOLLA_QUI" not in FOOTBALL_DATA_TOKEN:
+        if not roster and fd_id and FOOTBALL_DATA_TOKEN:
             try:
                 r = requests.get(f"https://api.football-data.org/v4/teams/{fd_id}", headers={"X-Auth-Token": FOOTBALL_DATA_TOKEN}, timeout=8)
                 if r.status_code == 200:
@@ -2202,7 +2165,7 @@ def api_tennis_today():
                 pass
 
     msg = (
-        "Circuito ATP Top 100 in pausa stagionale (fine novembre): usa il Simulatore Testa a Testa Top 100 qui sotto."
+        "Circuito ATP Top 100 in pausa stagionale: usa il Simulatore Testa a Testa Top 100 qui sotto."
         if off_season else "Match ATP Top 100 attivi"
     )
     res = {"off_season": off_season, "status_msg": msg, "matches": matches[:10], "top_players": ATP_TOP_PLAYERS}
@@ -2212,9 +2175,9 @@ def api_tennis_today():
 
 # --- AVVIO PROTETTO ANTI-429 ---
 init_db()
-if not cache_get("last_sync_v6_done", 1800):
+if not cache_get("last_sync_v9_done", 1800):
     sync_football_data(force=True)
-    cache_set("last_sync_v6_done", {"ts": time.time()})
+    cache_set("last_sync_v9_done", {"ts": time.time()})
 else:
     print("[i] Dati calcio già aggiornati di recente. Avvio rapido anti-429.")
 
@@ -2222,3 +2185,11 @@ scheduler = BackgroundScheduler()
 scheduler.add_job(sync_football_data, "cron", hour=7, minute=0)
 scheduler.add_job(sync_football_data, "cron", hour=23, minute=30)
 scheduler.start()
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "server:app",
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8000")),
+    )
