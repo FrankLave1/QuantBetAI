@@ -28,7 +28,7 @@ A local, mobile-first web platform for sports statistical analysis (**Football**
 
 1. **Clone the repository:**
    ```bash
-   git clone [https://github.com/FrankLave1/QuantBetAI.git](https://github.com/FrankLave1/QuantBetAI.git)
+   git clone https://github.com/FrankLave1/QuantBetAI.git
    cd QuantBetAI
 2. **(Recommended) Create and activate a virtual environment:**
    * **Windows (PowerShell):**
