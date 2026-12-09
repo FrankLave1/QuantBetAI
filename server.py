@@ -1,9 +1,13 @@
 import os
+import io
 import re
+import csv
 import json
 import time
 import math
+import queue
 import sqlite3
+import threading
 import unicodedata
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -26,29 +30,36 @@ try:
 except ImportError:
     cffi_requests = None
 
+try:
+    from playwright.sync_api import sync_playwright
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    sync_playwright = None
+    HAS_PLAYWRIGHT = False
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = str(BASE_DIR / "quantbet.db")
 INDEX_PATH = str(BASE_DIR / "index.html")
 
-app = FastAPI(title="QuantBet AI")
+app = FastAPI(title="QuantBet AI — Football Analytics v12")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# Token opzionale caricato esclusivamente da variabile d'ambiente (.env)
+# Token opzionale Football-Data.org letto esclusivamente da .env
 FOOTBALL_DATA_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "").strip()
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
 }
 
 SOFA_IMPERSONATE = "chrome"
-SOFA_COOKIES = {}
 SOFA_BLOCKED_UNTIL = 0
 
 FD_LEAGUES = {
     "SA": (135, "Serie A"),
     "PL": (39, "Premier League"),
     "PD": (140, "Liga"),
+    "BL1": (78, "Bundesliga"),
     "FL1": (61, "Ligue 1"),
     "CL": (2, "Champions"),
 }
@@ -57,30 +68,76 @@ ESPN_SOCCER_SLUGS = {
     135: "ita.1",
     39: "eng.1",
     140: "esp.1",
+    78: "ger.1",
     61: "fra.1",
+    203: "tur.1",
     2: "uefa.champions",
     3: "uefa.europa",
+    137: "ita.coppa_italia",
+    143: "esp.copa_del_rey",
+    45: "eng.fa",
+    48: "eng.league_cup",
+    81: "ger.dfb_pokal",
+    66: "fra.coupe_de_france",
 }
 
 LEAGUE_NAMES = {
     135: "Serie A",
     39: "Premier League",
     140: "Liga",
+    78: "Bundesliga",
     61: "Ligue 1",
+    203: "Süper Lig",
     2: "Champions",
     3: "Europa League",
+    137: "Coppa Italia",
+    143: "Copa del Rey",
+    45: "FA Cup",
+    48: "Carabao Cup",
+    81: "DFB-Pokal",
+    66: "Coupe de France",
+}
+
+CUP_LEAGUE_IDS = {137, 143, 45, 48, 81, 66}
+
+CUP_TO_DOMESTIC_SLUG = {
+    137: "ita.1",
+    143: "esp.1",
+    45: "eng.1",
+    48: "eng.1",
+    81: "ger.1",
+    66: "fra.1",
+}
+
+LEAGUE_TO_ELO_COUNTRY = {
+    135: "ITA", 137: "ITA",
+    39: "ENG", 45: "ENG", 48: "ENG",
+    140: "ESP", 143: "ESP",
+    78: "GER", 81: "GER",
+    61: "FRA", 66: "FRA",
+    203: "TUR",
 }
 
 LEAGUE_AVG_YELLOWS = {
-    135: 4.35,  # Serie A
-    39: 3.95,   # Premier League
-    140: 4.75,  # Liga
-    61: 3.90,   # Ligue 1
-    2: 4.05,    # Champions League
-    3: 4.45,    # Europa League
+    135: 4.35, 39: 3.95, 140: 4.75, 78: 4.10, 61: 3.90, 203: 4.95,
+    2: 4.05, 3: 4.45,
+    137: 4.30, 143: 4.65, 45: 3.70, 48: 3.80, 81: 4.15, 66: 3.75,
+}
+
+# Prior di riferimento per smorzamento Bayesiano delle statistiche di squadra (per singola squadra a partita)
+TEAM_STAT_PRIORS = {
+    "goals": 1.32,
+    "shots": 12.6,
+    "sot": 4.3,
+    "saves": 3.0,
+    "fouls": 11.4,
+    "offsides": 1.7,
+    "corners": 4.9,
+    "yellows": 2.15,
 }
 
 REFEREE_DB = {
+    # Italia
     "daniele orsato": {"overall": 4.65, "uefa": 4.35, "dom": 4.80},
     "maurizio mariani": {"overall": 4.75, "uefa": 4.40, "dom": 4.85},
     "davide massa": {"overall": 4.80, "uefa": 4.50, "dom": 4.95},
@@ -92,79 +149,205 @@ REFEREE_DB = {
     "fabio maresca": {"overall": 5.15, "uefa": 4.80, "dom": 5.25},
     "gianluca aureliano": {"overall": 4.70, "uefa": 4.40, "dom": 4.75},
     "matteo marcenaro": {"overall": 4.85, "uefa": 4.50, "dom": 4.90},
-    "clement turpin": {"overall": 3.70, "uefa": 3.85, "dom": 3.60},
-    "francois letexier": {"overall": 4.15, "uefa": 4.25, "dom": 4.05},
-    "benoit bastien": {"overall": 4.40, "uefa": 4.55, "dom": 4.30},
-    "szymon marciniak": {"overall": 4.35, "uefa": 4.15, "dom": 4.50},
+    "andrea colombo": {"overall": 4.65, "uefa": 4.35, "dom": 4.75},
+    "matteo marchetti": {"overall": 4.75, "uefa": 4.45, "dom": 4.85},
+    "michael fabbri": {"overall": 4.80, "uefa": 4.50, "dom": 4.85},
+    "luca pairetto": {"overall": 4.95, "uefa": 4.65, "dom": 5.05},
+    "rosario abisso": {"overall": 5.05, "uefa": 4.70, "dom": 5.15},
+    "marco di bello": {"overall": 4.90, "uefa": 4.60, "dom": 4.95},
+    "giovanni ayroldi": {"overall": 5.10, "uefa": 4.75, "dom": 5.20},
+    "gianluca manganiello": {"overall": 4.60, "uefa": 4.35, "dom": 4.70},
+    "antonio rapuano": {"overall": 4.85, "uefa": 4.55, "dom": 4.95},
+    "ermanno feliciani": {"overall": 4.65, "uefa": 4.40, "dom": 4.70},
+    "luca zufferli": {"overall": 4.50, "uefa": 4.30, "dom": 4.55},
+    # Turchia (Süper Lig)
+    "halil umut meler": {"overall": 5.05, "uefa": 4.70, "dom": 5.20},
+    "atilla karaoglan": {"overall": 5.10, "uefa": 4.75, "dom": 5.25},
+    "arda kardesler": {"overall": 5.00, "uefa": 4.65, "dom": 5.15},
+    "zorbay kucuk": {"overall": 5.20, "uefa": 4.80, "dom": 5.35},
+    "cihan aydin": {"overall": 4.85, "uefa": 4.55, "dom": 4.95},
+    "kadir saglam": {"overall": 5.25, "uefa": 4.85, "dom": 5.40},
+    "oguzhan cakir": {"overall": 4.90, "uefa": 4.60, "dom": 5.05},
+    "mehmet turkmen": {"overall": 4.75, "uefa": 4.50, "dom": 4.85},
+    "yasin kol": {"overall": 5.35, "uefa": 4.90, "dom": 5.50},
+    "ali sansalan": {"overall": 5.15, "uefa": 4.75, "dom": 5.30},
+    "direnc tonusluoglu": {"overall": 5.05, "uefa": 4.70, "dom": 5.15},
+    "burak pakkan": {"overall": 4.95, "uefa": 4.65, "dom": 5.10},
+    "cagdas altay": {"overall": 5.00, "uefa": 4.65, "dom": 5.10},
+    "volkan bayarslan": {"overall": 4.90, "uefa": 4.60, "dom": 5.05},
+    "bahattin simsek": {"overall": 5.10, "uefa": 4.75, "dom": 5.25},
+    "emre kargin": {"overall": 4.95, "uefa": 4.65, "dom": 5.05},
+    "turgut doman": {"overall": 5.15, "uefa": 4.80, "dom": 5.30},
+    "umit ozturk": {"overall": 5.20, "uefa": 4.80, "dom": 5.35},
+    "muhammet ali metoglu": {"overall": 4.85, "uefa": 4.55, "dom": 4.95},
+    # Germania
     "felix zwayer": {"overall": 4.75, "uefa": 4.65, "dom": 4.80},
     "daniel siebert": {"overall": 4.60, "uefa": 4.55, "dom": 4.65},
     "tobias stieler": {"overall": 4.25, "uefa": 4.30, "dom": 4.20},
     "harm osmers": {"overall": 4.30, "uefa": 4.35, "dom": 4.25},
+    "sven jablonski": {"overall": 4.45, "uefa": 4.40, "dom": 4.50},
+    "sascha stegemann": {"overall": 4.35, "uefa": 4.30, "dom": 4.40},
+    "daniel schlager": {"overall": 4.55, "uefa": 4.45, "dom": 4.60},
+    "matthias jollenbeck": {"overall": 4.40, "uefa": 4.35, "dom": 4.45},
+    "florian badstubner": {"overall": 4.20, "uefa": 4.25, "dom": 4.15},
+    "christian dingert": {"overall": 4.35, "uefa": 4.30, "dom": 4.40},
+    "bastian dankert": {"overall": 4.45, "uefa": 4.40, "dom": 4.50},
+    "deniz aytekin": {"overall": 4.15, "uefa": 4.20, "dom": 4.10},
+    "martin petersen": {"overall": 4.30, "uefa": 4.25, "dom": 4.35},
+    "robert schroder": {"overall": 4.50, "uefa": 4.40, "dom": 4.55},
+    "tobias welz": {"overall": 4.25, "uefa": 4.25, "dom": 4.25},
+    "frank willenborg": {"overall": 4.15, "uefa": 4.20, "dom": 4.10},
+    "benjamin brand": {"overall": 4.35, "uefa": 4.30, "dom": 4.40},
+    # Francia
+    "clement turpin": {"overall": 3.70, "uefa": 3.85, "dom": 3.60},
+    "francois letexier": {"overall": 4.15, "uefa": 4.25, "dom": 4.05},
+    "benoit bastien": {"overall": 4.40, "uefa": 4.55, "dom": 4.30},
+    "stephanie frappart": {"overall": 4.25, "uefa": 4.30, "dom": 4.20},
+    "jerome brisard": {"overall": 4.10, "uefa": 4.20, "dom": 4.05},
+    "willy delajod": {"overall": 4.00, "uefa": 4.10, "dom": 3.95},
+    "ruddy buquet": {"overall": 4.35, "uefa": 4.40, "dom": 4.30},
+    "bastien dechepy": {"overall": 4.20, "uefa": 4.25, "dom": 4.15},
+    "eric wattellier": {"overall": 3.95, "uefa": 4.05, "dom": 3.90},
+    # Inghilterra & Scozia
     "michael oliver": {"overall": 3.85, "uefa": 4.10, "dom": 3.75},
     "anthony taylor": {"overall": 4.15, "uefa": 4.35, "dom": 4.05},
     "chris kavanagh": {"overall": 4.30, "uefa": 4.40, "dom": 4.25},
+    "john brooks": {"overall": 4.45, "uefa": 4.40, "dom": 4.50},
+    "stuart attwell": {"overall": 4.10, "uefa": 4.20, "dom": 4.05},
+    "simon hooper": {"overall": 4.25, "uefa": 4.30, "dom": 4.20},
+    "sam barrott": {"overall": 4.05, "uefa": 4.15, "dom": 4.00},
+    "robert jones": {"overall": 4.20, "uefa": 4.25, "dom": 4.15},
+    "peter bankes": {"overall": 4.30, "uefa": 4.35, "dom": 4.25},
+    "jarred gillett": {"overall": 4.05, "uefa": 4.15, "dom": 4.00},
+    "andy madley": {"overall": 4.15, "uefa": 4.20, "dom": 4.10},
+    "nick walsh": {"overall": 4.50, "uefa": 4.40, "dom": 4.60},
+    "john beaton": {"overall": 4.55, "uefa": 4.45, "dom": 4.65},
+    # Spagna
     "jesus gil manzano": {"overall": 5.20, "uefa": 4.70, "dom": 5.45},
     "jose maria sanchez martinez": {"overall": 5.35, "uefa": 4.80, "dom": 5.55},
+    "jose maria sanchez": {"overall": 5.35, "uefa": 4.80, "dom": 5.55},
     "alejandro hernandez": {"overall": 5.40, "uefa": 4.90, "dom": 5.60},
-    "mateu lahoz": {"overall": 5.10, "uefa": 4.85, "dom": 5.20},
+    "ricardo de burgos bengoetxea": {"overall": 4.95, "uefa": 4.65, "dom": 5.10},
+    "ricardo de burgos": {"overall": 4.95, "uefa": 4.65, "dom": 5.10},
+    "cesar soto grado": {"overall": 5.15, "uefa": 4.75, "dom": 5.30},
+    "juan martinez munuera": {"overall": 5.05, "uefa": 4.70, "dom": 5.20},
+    "guillermo cuadra fernandez": {"overall": 5.10, "uefa": 4.75, "dom": 5.25},
+    "jose luis munuera montero": {"overall": 5.00, "uefa": 4.65, "dom": 5.15},
+    "alejandro muniz ruiz": {"overall": 5.15, "uefa": 4.80, "dom": 5.30},
+    "javier alberola rojas": {"overall": 4.55, "uefa": 4.40, "dom": 4.65},
+    "miguel angel ortiz arias": {"overall": 4.90, "uefa": 4.60, "dom": 5.05},
+    # Resto UEFA
+    "szymon marciniak": {"overall": 4.35, "uefa": 4.15, "dom": 4.50},
+    "pawel raczkowski": {"overall": 4.65, "uefa": 4.55, "dom": 4.75},
+    "damian sylwestrzak": {"overall": 4.55, "uefa": 4.45, "dom": 4.65},
     "danny makkelie": {"overall": 3.95, "uefa": 4.15, "dom": 3.85},
     "serdar gozubuyuk": {"overall": 4.30, "uefa": 4.45, "dom": 4.20},
+    "allard lindhout": {"overall": 4.15, "uefa": 4.25, "dom": 4.10},
+    "sander van der eijk": {"overall": 4.05, "uefa": 4.15, "dom": 4.00},
+    "dennis higler": {"overall": 4.10, "uefa": 4.20, "dom": 4.05},
     "slavko vincic": {"overall": 4.35, "uefa": 4.20, "dom": 4.50},
-    "istvan kovacs": {"overall": 5.15, "uefa": 5.05, "dom": 5.25},
-    "joao pinheiro": {"overall": 4.85, "uefa": 4.65, "dom": 4.95},
-    "glenn nyberg": {"overall": 3.65, "uefa": 3.75, "dom": 3.55},
-    "irfan peljto": {"overall": 4.55, "uefa": 4.45, "dom": 4.65},
     "rade obrenovic": {"overall": 4.65, "uefa": 4.55, "dom": 4.75},
+    "matej jug": {"overall": 4.70, "uefa": 4.60, "dom": 4.80},
+    "istvan kovacs": {"overall": 5.15, "uefa": 5.05, "dom": 5.25},
+    "horatiu fesnic": {"overall": 4.85, "uefa": 4.70, "dom": 4.95},
+    "radu petrescu": {"overall": 4.90, "uefa": 4.75, "dom": 5.00},
+    "marian barbu": {"overall": 4.80, "uefa": 4.65, "dom": 4.90},
+    "joao pinheiro": {"overall": 4.85, "uefa": 4.65, "dom": 4.95},
+    "luis godinho": {"overall": 5.05, "uefa": 4.80, "dom": 5.20},
+    "tiago martins": {"overall": 4.95, "uefa": 4.75, "dom": 5.10},
+    "antonio nobre": {"overall": 5.00, "uefa": 4.75, "dom": 5.15},
+    "glenn nyberg": {"overall": 3.65, "uefa": 3.75, "dom": 3.55},
+    "mohammed al hakim": {"overall": 3.95, "uefa": 4.05, "dom": 3.90},
+    "irfan peljto": {"overall": 4.55, "uefa": 4.45, "dom": 4.65},
     "sandro schaerer": {"overall": 4.50, "uefa": 4.40, "dom": 4.60},
     "urs schnyder": {"overall": 4.45, "uefa": 4.35, "dom": 4.55},
+    "lukas fahndrich": {"overall": 4.60, "uefa": 4.50, "dom": 4.70},
     "espen eskas": {"overall": 3.90, "uefa": 4.05, "dom": 3.80},
-    "georgios kominis": {"overall": 4.80, "uefa": 4.65, "dom": 4.90},
-    "halil umut meler": {"overall": 4.90, "uefa": 4.70, "dom": 5.05},
+    "rohit saggi": {"overall": 4.10, "uefa": 4.20, "dom": 4.05},
+    "kristoffer hagenes": {"overall": 4.05, "uefa": 4.15, "dom": 4.00},
     "lawrence visser": {"overall": 4.55, "uefa": 4.45, "dom": 4.60},
+    "erik lambrechts": {"overall": 4.45, "uefa": 4.40, "dom": 4.50},
+    "jasper vergoote": {"overall": 4.40, "uefa": 4.35, "dom": 4.45},
     "donatas rumsas": {"overall": 4.40, "uefa": 4.35, "dom": 4.45},
+    "manfredas lukjancukas": {"overall": 4.50, "uefa": 4.45, "dom": 4.55},
     "ivan kruzliak": {"overall": 4.70, "uefa": 4.60, "dom": 4.80},
+    "filip glova": {"overall": 4.65, "uefa": 4.55, "dom": 4.75},
     "andris treimanis": {"overall": 4.60, "uefa": 4.50, "dom": 4.70},
+    "georgi kabakov": {"overall": 4.95, "uefa": 4.80, "dom": 5.10},
     "georgii kabakov": {"overall": 4.95, "uefa": 4.80, "dom": 5.10},
     "igor pajac": {"overall": 4.83, "uefa": 4.65, "dom": 4.90},
+    "duje strukan": {"overall": 4.75, "uefa": 4.60, "dom": 4.85},
+    "morten krogh": {"overall": 4.15, "uefa": 4.20, "dom": 4.10},
+    "jakob kehlet": {"overall": 4.20, "uefa": 4.25, "dom": 4.15},
+    "anastasios sidiropoulos": {"overall": 4.80, "uefa": 4.65, "dom": 4.95},
+    "tasos papapetrou": {"overall": 4.85, "uefa": 4.70, "dom": 4.95},
+    "mykola balakin": {"overall": 4.65, "uefa": 4.55, "dom": 4.75},
+    "tamas bognar": {"overall": 4.75, "uefa": 4.65, "dom": 4.85},
+    "nikola dabanovic": {"overall": 4.85, "uefa": 4.70, "dom": 4.95},
+    "srdjan jovanovic": {"overall": 4.70, "uefa": 4.55, "dom": 4.80},
+    "nenad minakovic": {"overall": 4.80, "uefa": 4.65, "dom": 4.90},
+    "sebastian gishamer": {"overall": 4.55, "uefa": 4.45, "dom": 4.65},
+    "julian weinberger": {"overall": 4.50, "uefa": 4.40, "dom": 4.60},
+    "kristo tohver": {"overall": 4.35, "uefa": 4.30, "dom": 4.40},
+    "elchin masiyev": {"overall": 4.75, "uefa": 4.60, "dom": 4.85},
 }
 
 TEAM_ALIASES = {
-    "barca": "barcelona", "psg": "paris saint germain", "man city": "manchester city",
-    "man united": "manchester united", "man utd": "manchester united", "spurs": "tottenham",
-    "wolves": "wolverhampton", "inter": "internazionale", "milan": "ac milan",
-    "atleti": "atletico madrid", "bilbao": "athletic club", "gladbach": "monchengladbach",
-    "leverkusen": "bayer leverkusen", "bayern": "bayern munich", "dortmund": "borussia dortmund",
-    "rb leipzig": "rb leipzig", "leipzig": "rb leipzig", "frankfurt": "eintracht frankfurt",
-    "c palace": "crystal palace", "nottm forest": "nottingham forest", "real sociedad": "real sociedad",
-    "betis": "real betis", "marseille": "olympique marseille", "lyon": "olympique lyonnais",
+    "barca": "barcelona", "psg": "paris saint germain", "paris sg": "paris saint germain",
+    "man city": "manchester city", "man united": "manchester united", "man utd": "manchester united",
+    "spurs": "tottenham", "wolves": "wolverhampton", "inter": "internazionale",
+    "inter milan": "internazionale", "milan": "ac milan", "atleti": "atletico madrid",
+    "atletico": "atletico madrid", "bilbao": "athletic club", "athletic bilbao": "athletic club",
+    "gladbach": "monchengladbach", "borussia m gladbach": "monchengladbach",
+    "leverkusen": "bayer leverkusen", "bayern": "bayern munich", "bayern munchen": "bayern munich",
+    "dortmund": "borussia dortmund", "rb leipzig": "rb leipzig", "leipzig": "rb leipzig",
+    "frankfurt": "eintracht frankfurt", "mainz": "mainz", "stuttgart": "stuttgart",
+    "freiburg": "freiburg", "werder": "werder bremen", "hoffenheim": "hoffenheim",
+    "augsburg": "augsburg", "wolfsburg": "wolfsburg", "union berlin": "union berlin",
+    "heidenheim": "heidenheim", "st pauli": "st pauli", "bochum": "bochum", "holstein kiel": "holstein kiel",
+    "c palace": "crystal palace", "nottm forest": "nottingham forest", "forest": "nottingham forest",
+    "real sociedad": "real sociedad", "sociedad": "real sociedad", "betis": "real betis",
+    "marseille": "olympique marseille", "lyon": "olympique lyonnais",
+    "hellas verona": "verona", "verona": "verona",
+    # Turchia
+    "galatasaray": "galatasaray", "fenerbahce": "fenerbahce", "besiktas": "besiktas",
+    "trabzonspor": "trabzonspor", "basaksehir": "istanbul basaksehir", "buyuksehir": "istanbul basaksehir",
+    "istanbul basaksehir": "istanbul basaksehir", "rams basaksehir": "istanbul basaksehir",
+    "samsunspor": "samsunspor", "goztepe": "goztepe", "eyupspor": "eyupspor",
+    "kasimpasa": "kasimpasa", "konyaspor": "konyaspor", "kayserispor": "kayserispor",
+    "antalyaspor": "antalyaspor", "alanyaspor": "alanyaspor",
+    "rizespor": "caykur rizespor", "caykur rizespor": "caykur rizespor",
+    "gaziantep": "gaziantep", "gaziantep fk": "gaziantep", "sivasspor": "sivasspor",
+    "hatayspor": "hatayspor", "adana demirspor": "adana demirspor", "bodrum": "bodrum",
+    "bodrumspor": "bodrum", "kocaelispor": "kocaelispor", "genclerbirligi": "genclerbirligi",
+    "karagumruk": "fatih karagumruk", "fatih karagumruk": "fatih karagumruk",
+    # Extra-Top 5 UEFA
     "shakhtar": "shakhtar donetsk", "shakthar": "shakhtar donetsk", "shaktar": "shakhtar donetsk",
-    "shakhtar donetsk": "shakhtar donetsk",
-    "slavia praha": "slavia prague", "sparta praha": "sparta prague",
+    "shakhtar donetsk": "shakhtar donetsk", "slavia praha": "slavia prague", "sparta praha": "sparta prague",
     "viktoria plzen": "viktoria plzen", "plzen": "viktoria plzen",
     "crvena zvezda": "red star belgrade", "red star": "red star belgrade",
     "sl bratislava": "slovan bratislava", "slovan bratislava": "slovan bratislava",
     "kobenhavn": "copenhagen", "fc copenhagen": "copenhagen",
-    "bodo glimt": "bodo glimt", "sporting cp": "sporting", "sporting": "sporting",
-    "psv": "psv eindhoven", "az": "az alkmaar", "club brugge": "club brugge",
-    "union sg": "union saint gilloise", "usg": "union saint gilloise", "olympiakos": "olympiacos",
-    "gnk dinamo": "dinamo zagreb", "dinamo zagreb": "dinamo zagreb",
-    "rb salzburg": "rb salzburg", "salzburg": "rb salzburg",
-    "sturm graz": "sturm graz", "young boys": "young boys",
-    "qarabag": "qarabag", "galatasaray": "galatasaray", "fenerbahce": "fenerbahce",
-    "besiktas": "besiktas", "benfica": "benfica", "porto": "porto", "braga": "braga",
-    "feyenoord": "feyenoord", "ajax": "ajax", "twente": "twente",
+    "bodo glimt": "bodo glimt", "sporting cp": "sporting", "sporting lisbon": "sporting",
+    "sporting": "sporting", "psv": "psv eindhoven", "az": "az alkmaar",
+    "club brugge": "club brugge", "brugge": "club brugge",
+    "union sg": "union saint gilloise", "usg": "union saint gilloise", "saint gilloise": "union saint gilloise",
+    "olympiakos": "olympiacos", "gnk dinamo": "dinamo zagreb", "dinamo zagreb": "dinamo zagreb",
+    "rb salzburg": "rb salzburg", "salzburg": "rb salzburg", "sturm graz": "sturm graz",
+    "young boys": "young boys", "qarabag": "qarabag", "benfica": "benfica", "porto": "porto",
+    "braga": "braga", "feyenoord": "feyenoord", "ajax": "ajax", "twente": "twente",
     "celtic": "celtic", "rangers": "rangers", "paok": "paok", "panathinaikos": "panathinaikos",
     "ferencvaros": "ferencvaros", "ludogorets": "ludogorets", "fcsb": "fcsb",
     "malmo": "malmo", "elfsborg": "elfsborg", "midtjylland": "midtjylland",
     "anderlecht": "anderlecht", "gent": "gent", "genk": "genk",
-    "maccabi tel aviv": "maccabi tel aviv", "rfs": "rigas fs",
-    "pafos": "pafos", "kairat": "kairat almaty", "lech poznan": "lech poznan",
-    "levski sofia": "levski sofia", "sabah": "sabah", "ararat armenia": "ararat armenia",
+    "maccabi tel aviv": "maccabi tel aviv", "rfs": "rigas fs", "pafos": "pafos",
+    "kairat": "kairat almaty", "lech poznan": "lech poznan", "levski sofia": "levski sofia",
+    "viking": "viking", "viking fk": "viking", "sabah": "sabah", "sabah fk": "sabah",
 }
 
 GENERIC_WORDS = {
     "united", "city", "real", "sporting", "dynamo", "dinamo", "athletic", "atletico",
-    "inter", "olympique", "saint", "royal", "racing", "union", "club", "sport", "football",
+    "inter", "olympique", "saint", "royal", "racing", "union", "club", "sport", "football", "spor", "istanbul",
 }
 
 ZONE_LABELS = {
@@ -188,36 +371,115 @@ MATCHUP_PRIORITY = {
     "ATT_C": ["DEF_C", "MID_D", "DEF_L", "DEF_R"],
 }
 
-ATP_TOP_PLAYERS = [
-    {"name": "Jannik Sinner", "rank": 1, "style": "ALL-COURT", "elo_hard": 2230, "elo_clay": 2090, "elo_grass": 2110, "ace": 8.6, "df": 1.8, "brk": 2.95},
-    {"name": "Carlos Alcaraz", "rank": 2, "style": "ALL-COURT", "elo_hard": 2145, "elo_clay": 2220, "elo_grass": 2190, "ace": 6.4, "df": 2.4, "brk": 3.15},
-    {"name": "Alexander Zverev", "rank": 3, "style": "ATTACCANTE", "elo_hard": 2125, "elo_clay": 2110, "elo_grass": 2010, "ace": 10.2, "df": 2.1, "brk": 2.35},
-    {"name": "Taylor Fritz", "rank": 4, "style": "BIG SERVER", "elo_hard": 2065, "elo_clay": 1950, "elo_grass": 2040, "ace": 11.4, "df": 2.0, "brk": 2.05},
-    {"name": "Novak Djokovic", "rank": 5, "style": "CONTRATTACCANTE", "elo_hard": 2115, "elo_clay": 2085, "elo_grass": 2130, "ace": 7.8, "df": 2.2, "brk": 2.85},
-    {"name": "Daniil Medvedev", "rank": 6, "style": "CONTRATTACCANTE", "elo_hard": 2080, "elo_clay": 1930, "elo_grass": 1990, "ace": 8.9, "df": 3.4, "brk": 2.65},
-    {"name": "Jack Draper", "rank": 7, "style": "MANCINO", "elo_hard": 2040, "elo_clay": 1940, "elo_grass": 2035, "ace": 9.8, "df": 2.9, "brk": 2.40},
-    {"name": "Alex de Minaur", "rank": 8, "style": "CONTRATTACCANTE", "elo_hard": 2035, "elo_clay": 1945, "elo_grass": 2010, "ace": 5.2, "df": 2.3, "brk": 2.90},
-    {"name": "Ben Shelton", "rank": 9, "style": "BIG SERVER", "elo_hard": 2020, "elo_clay": 1880, "elo_grass": 1975, "ace": 12.1, "df": 3.5, "brk": 1.85},
-    {"name": "Lorenzo Musetti", "rank": 10, "style": "ALL-COURT", "elo_hard": 1955, "elo_clay": 2055, "elo_grass": 2020, "ace": 5.8, "df": 2.1, "brk": 2.55},
-    {"name": "Casper Ruud", "rank": 11, "style": "ATTACCANTE", "elo_hard": 1960, "elo_clay": 2080, "elo_grass": 1850, "ace": 6.9, "df": 2.2, "brk": 2.45},
-    {"name": "Andrey Rublev", "rank": 12, "style": "ATTACCANTE", "elo_hard": 2005, "elo_clay": 1985, "elo_grass": 1930, "ace": 8.3, "df": 2.5, "brk": 2.30},
-    {"name": "Holger Rune", "rank": 13, "style": "ATTACCANTE", "elo_hard": 1990, "elo_clay": 2015, "elo_grass": 1950, "ace": 7.5, "df": 3.1, "brk": 2.50},
-    {"name": "Arthur Fils", "rank": 14, "style": "ATTACCANTE", "elo_hard": 1980, "elo_clay": 1995, "elo_grass": 1940, "ace": 7.4, "df": 2.8, "brk": 2.35},
-    {"name": "Tommy Paul", "rank": 15, "style": "ALL-COURT", "elo_hard": 2000, "elo_clay": 1965, "elo_grass": 2015, "ace": 6.8, "df": 2.0, "brk": 2.60},
-    {"name": "Stefanos Tsitsipas", "rank": 16, "style": "ATTACCANTE", "elo_hard": 1965, "elo_clay": 2060, "elo_grass": 1920, "ace": 8.1, "df": 2.4, "brk": 2.25},
-    {"name": "Matteo Berrettini", "rank": 18, "style": "BIG SERVER", "elo_hard": 1970, "elo_clay": 1980, "elo_grass": 2050, "ace": 11.8, "df": 1.9, "brk": 1.95},
-    {"name": "Flavio Cobolli", "rank": 22, "style": "ALL-COURT", "elo_hard": 1935, "elo_clay": 1955, "elo_grass": 1900, "ace": 6.2, "df": 2.7, "brk": 2.40},
-    {"name": "Jakub Mensik", "rank": 24, "style": "BIG SERVER", "elo_hard": 1965, "elo_clay": 1910, "elo_grass": 1930, "ace": 11.2, "df": 3.0, "brk": 2.10},
-    {"name": "Joao Fonseca", "rank": 26, "style": "ATTACCANTE", "elo_hard": 1955, "elo_clay": 1985, "elo_grass": 1905, "ace": 8.5, "df": 2.6, "brk": 2.45},
-]
-
 LAST_SYNC_TS = 0
 SYNC_COOLDOWN = 65
 
 
+# --- 0. WORKER PLAYWRIGHT THREAD-SAFE PER SOFASCORE ---
+class SofaBrowserWorker:
+    """Esegue fetch() dentro un vero Chromium headless su sofascore.com in un thread dedicato."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._req_q = queue.Queue()
+        self._started = False
+        self._failed = False
+
+    def _ensure_started(self):
+        if self._started or self._failed or not HAS_PLAYWRIGHT:
+            return
+        with self._lock:
+            if self._started or self._failed:
+                return
+            t = threading.Thread(target=self._run_loop, daemon=True, name="SofaPlaywrightWorker")
+            t.start()
+            self._started = True
+
+    def _run_loop(self):
+        try:
+            pw = sync_playwright().start()
+            browser = pw.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            )
+            ctx = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                locale="it-IT",
+                viewport={"width": 1280, "height": 800},
+            )
+            page = ctx.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            print("[Sofascore-PW] Avvio sessione Chromium headless...")
+            page.goto("https://www.sofascore.com/", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1800)
+            print("[Sofascore-PW] Sessione pronta (bypass Cloudflare attivo).")
+        except Exception as e:
+            print(f"[Sofascore-PW] Impossibile avviare Chromium ({e}). Uso UEFA API + WorldFootball + ESPN.")
+            self._failed = True
+            while not self._req_q.empty():
+                try:
+                    _, rq = self._req_q.get_nowait()
+                    rq.put(None)
+                except Exception:
+                    break
+            return
+
+        while True:
+            path, res_q = self._req_q.get()
+            url = f"https://api.sofascore.com/api/v1{path}"
+            try:
+                out = self._eval_fetch(page, url)
+                if out and out.get("status") == 403:
+                    page.goto("https://www.sofascore.com/", wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(1500)
+                    out = self._eval_fetch(page, url)
+                if out and out.get("status") == 200 and out.get("text"):
+                    res_q.put(json.loads(out["text"]))
+                else:
+                    st = (out or {}).get("status", "err")
+                    if st != 404:
+                        print(f"[Sofascore-PW] HTTP {st} su {path}")
+                    res_q.put(None)
+            except Exception as e:
+                print(f"[Sofascore-PW] Errore fetch {path}: {e}")
+                res_q.put(None)
+
+    @staticmethod
+    def _eval_fetch(page, url: str):
+        return page.evaluate(
+            """async (u) => {
+                try {
+                    const r = await fetch(u, { credentials: 'include', headers: { 'Accept': '*/*' } });
+                    const text = await r.text();
+                    return { status: r.status, text };
+                } catch (err) {
+                    return { status: 0, text: '' };
+                }
+            }""",
+            url,
+        )
+
+    def get_json(self, path: str, timeout: int = 12):
+        if not HAS_PLAYWRIGHT or self._failed:
+            return None
+        self._ensure_started()
+        res_q = queue.Queue(maxsize=1)
+        self._req_q.put((path, res_q))
+        try:
+            return res_q.get(timeout=timeout + 10)
+        except queue.Empty:
+            return None
+
+
+SOFA_WORKER = SofaBrowserWorker()
+
+
 # --- 1. DATABASE & HELPERS ---
+def _db_conn():
+    return sqlite3.connect(DB_PATH, timeout=15)
+
+
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = _db_conn()
     c = conn.cursor()
     c.execute("""
         CREATE TABLE IF NOT EXISTS v2_football_history (
@@ -264,7 +526,7 @@ def init_db():
 
 
 def cache_get(key: str, ttl_sec: int):
-    conn = sqlite3.connect(DB_PATH)
+    conn = _db_conn()
     row = conn.execute("SELECT updated_at, payload FROM v2_cache WHERE cache_key = ?", (key,)).fetchone()
     conn.close()
     if row and (time.time() - row[0]) < ttl_sec:
@@ -276,7 +538,7 @@ def cache_get(key: str, ttl_sec: int):
 
 
 def cache_set(key: str, data):
-    conn = sqlite3.connect(DB_PATH)
+    conn = _db_conn()
     conn.execute(
         "INSERT OR REPLACE INTO v2_cache (cache_key, updated_at, payload) VALUES (?, ?, ?)",
         (key, time.time(), json.dumps(data)),
@@ -287,14 +549,20 @@ def cache_set(key: str, data):
 
 def _to_float(val) -> float:
     try:
+        if isinstance(val, str):
+            val = val.replace("%", "").replace(",", ".").strip()
         return float(val)
     except Exception:
         return 0.0
 
 
-def sofascore_get(path: str, timeout: int = 8):
-    """Interroga api.sofascore.com con circuit-breaker: se Cloudflare blocca (403), evita rallentamenti per 30 min."""
-    global SOFA_IMPERSONATE, SOFA_COOKIES, SOFA_BLOCKED_UNTIL
+def sofascore_get(path: str, timeout: int = 10):
+    global SOFA_BLOCKED_UNTIL
+    if HAS_PLAYWRIGHT and not SOFA_WORKER._failed:
+        data = SOFA_WORKER.get_json(path, timeout=timeout)
+        if data is not None:
+            return data
+
     if cffi_requests is None or time.time() < SOFA_BLOCKED_UNTIL:
         return None
 
@@ -306,22 +574,16 @@ def sofascore_get(path: str, timeout: int = 8):
         "Origin": "https://www.sofascore.com",
     }
     try:
-        r = cffi_requests.get(
-            url,
-            impersonate=SOFA_IMPERSONATE,
-            headers=clean_headers,
-            cookies=SOFA_COOKIES or None,
-            timeout=timeout,
-        )
+        r = cffi_requests.get(url, impersonate=SOFA_IMPERSONATE, headers=clean_headers, timeout=timeout)
         if r.status_code == 200:
             return r.json()
         if r.status_code == 404:
             return None
         if r.status_code == 403:
             SOFA_BLOCKED_UNTIL = time.time() + 1800
-            print("[Sofascore] Bloccato da Cloudflare (HTTP 403): pausa automatica 30 min.")
-    except Exception as e:
-        print(f"[Sofascore] Errore {path}: {e}")
+            print("[Sofascore] HTTP 403 via curl_cffi: pausa 30 min.")
+    except Exception:
+        pass
     return None
 
 
@@ -331,7 +593,7 @@ def norm_text(s: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     if s in TEAM_ALIASES:
         return TEAM_ALIASES[s]
-    s = re.sub(r"\b(fc|ac|as|us|ss|sc|cf|afc|ssc|fk|sk|nk|gnk|bk|ik|sv|vfb|vfl|tsg|pfc|calcio|club|de|del|la|le)\b", " ", s)
+    s = re.sub(r"\b(fc|ac|as|us|ss|sc|cf|afc|ssc|fk|sk|nk|gnk|bk|ik|sv|vfb|vfl|tsg|pfc|calcio|club|de|del|la|le|1|04|05|1899)\b", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return TEAM_ALIASES.get(s, s)
 
@@ -386,55 +648,201 @@ def infer_zone_from_raw(pos_raw: str, role: str):
     return None
 
 
-# --- 2. SYNC CALCIO (CON O SENZA FOOTBALL-DATA TOKEN) ---
-def _sync_espn_league(cursor, league_id: int, slug: str, league_name: str):
-    """Sincronizza partite e storico da ESPN pubblico (zero API key richiesta)."""
-    tot_h, tot_u = 0, 0
-    try:
-        r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard", headers=HEADERS, timeout=10)
-        if r.status_code != 200:
-            return 0, 0
-        events = r.json().get("events") or []
-        cursor.execute("DELETE FROM v2_football_upcoming WHERE league_id = ?", (league_id,))
-        for ev in events:
-            comp = (ev.get("competitions") or [{}])[0]
-            comps = comp.get("competitors") or []
-            if len(comps) < 2:
-                continue
-            home = next((t for t in comps if t.get("homeAway") == "home"), comps[0])
-            away = next((t for t in comps if t.get("homeAway") == "away"), comps[1])
-            h_nm = home["team"].get("shortDisplayName") or home["team"].get("displayName", "Home")
-            a_nm = away["team"].get("shortDisplayName") or away["team"].get("displayName", "Away")
-            st_type = (comp.get("status") or {}).get("type") or {}
-            state = st_type.get("state", "pre")
+# --- 1B. CLUBELO: AUTO-CLASSIFICAZIONE BIG / MEDIE / PICCOLE ---
+def load_clubelo_ratings():
+    """Scarica la classifica ClubElo europea (CSV gratuito, 1 chiamata al giorno)."""
+    ck = "clubelo_ratings_v12"
+    cached = cache_get(ck, 86400)
+    if cached is not None:
+        return cached
 
-            if state == "post":
-                cursor.execute(
-                    "INSERT OR IGNORE INTO v2_football_history VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (str(ev["id"]), league_id, ev["date"], h_nm, a_nm, int(_to_float(home.get("score"))), int(_to_float(away.get("score")))),
-                )
-                tot_h += 1
-            else:
-                try:
-                    md = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
-                    lbl = "LIVE" if state == "in" else md.astimezone().strftime("%d/%m %H:%M")
-                except Exception:
-                    lbl = st_type.get("shortDetail", "In programma")
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO v2_football_upcoming
-                    (fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id, espn_event_id, espn_home_id, espn_away_id, referee_name)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, '')
-                    """,
-                    (
-                        str(ev["id"]), league_id, league_name, ev["date"], h_nm, a_nm, lbl,
-                        str(ev["id"]), str(home["team"].get("id") or ""), str(away["team"].get("id") or ""),
-                    ),
-                )
-                tot_u += 1
-    except Exception as e:
-        print(f"[!] Errore ESPN sync {slug}: {e}")
-    return tot_h, tot_u
+    by_norm = {}
+    by_country = {}
+    now_utc = datetime.now(timezone.utc)
+
+    for delta in (0, 1, 2):
+        d_str = (now_utc - timedelta(days=delta)).strftime("%Y-%m-%d")
+        try:
+            r = requests.get(f"http://api.clubelo.com/{d_str}", headers=HEADERS, timeout=10)
+            if r.status_code != 200 or "Club,Country,Level,Elo" not in r.text[:120]:
+                continue
+            reader = csv.DictReader(io.StringIO(r.text))
+            for row in reader:
+                club = (row.get("Club") or "").strip()
+                country = (row.get("Country") or "").strip().upper()
+                lvl = int(_to_float(row.get("Level") or 1))
+                elo = round(_to_float(row.get("Elo") or 0), 1)
+                if not club or elo < 900:
+                    continue
+                nc = norm_text(club)
+                rec = {"elo": elo, "country": country, "level": lvl, "raw": club}
+                if nc and (nc not in by_norm or elo > by_norm[nc]["elo"]):
+                    by_norm[nc] = rec
+                if lvl == 1 and country:
+                    by_country.setdefault(country, []).append(elo)
+            if len(by_norm) > 100:
+                break
+        except Exception as e:
+            print(f"[ClubElo] Errore fetch {d_str}: {e}")
+
+    # Calcola soglie Big (top 30%) e Piccole (bottom 30%) per ciascun paese (Livello 1)
+    country_thresholds = {}
+    for ctry, elos in by_country.items():
+        s = sorted(elos, reverse=True)
+        n = len(s)
+        if n >= 6:
+            country_thresholds[ctry] = {
+                "big_min": s[max(0, int(n * 0.30) - 1)],
+                "small_max": s[min(n - 1, int(n * 0.70))],
+                "median": s[n // 2],
+            }
+
+    payload = {"by_norm": by_norm, "thresholds": country_thresholds}
+    if by_norm:
+        cache_set(ck, payload)
+        print(f"[ClubElo] Caricati {len(by_norm)} club europei ({len(country_thresholds)} campionati).")
+    return payload
+
+
+def lookup_team_elo(team_name: str, elo_data: dict):
+    by_norm = (elo_data or {}).get("by_norm") or {}
+    if not by_norm:
+        return None, ""
+    nt = norm_text(team_name)
+    if nt in by_norm:
+        return by_norm[nt]["elo"], by_norm[nt]["country"]
+    # Match parziale controllato
+    best = None
+    for k, rec in by_norm.items():
+        if teams_match(nt, k):
+            if best is None or rec["elo"] > best["elo"]:
+                best = rec
+    if best:
+        return best["elo"], best["country"]
+    return None, ""
+
+
+def compute_auto_tier(team_name: str, league_id: int, elo_data: dict, fallback_tiers: dict, fallback_tiers_norm: dict):
+    """Classifica automaticamente Big / Medie / Piccole usando ClubElo (con fallback classifica locale)."""
+    elo, ctry = lookup_team_elo(team_name, elo_data)
+    thresholds = (elo_data or {}).get("thresholds") or {}
+
+    if elo is not None:
+        if league_id in (2, 3):
+            # In Champions / Europa League usa soglie europee reali (es. Feyenoord ~1750 = Medie, Viking ~1530 = Piccole)
+            if elo >= 1825:
+                return "Big", elo
+            if elo >= 1645:
+                return "Medie", elo
+            return "Piccole", elo
+
+        # Nei campionati nazionali e coppe usa le soglie del campionato di appartenenza
+        target_ctry = LEAGUE_TO_ELO_COUNTRY.get(league_id) or ctry
+        th = thresholds.get(target_ctry)
+        if th:
+            if elo >= th["big_min"]:
+                return "Big", elo
+            if elo <= th["small_max"]:
+                return "Piccole", elo
+            return "Medie", elo
+
+    # Fallback classifica storica dal DB
+    if team_name in fallback_tiers:
+        return fallback_tiers[team_name], elo or 1600.0
+    nt = norm_text(team_name)
+    if nt in fallback_tiers_norm:
+        return fallback_tiers_norm[nt], elo or 1600.0
+    for k, v in fallback_tiers.items():
+        if teams_match(team_name, k):
+            return v, elo or 1600.0
+    return "Medie", elo or 1600.0
+
+
+# --- 2. SYNC CALCIO COMPLETO (FIX CHUNKING ESPN PER SÜPER LIG, EUROPA LEAGUE E COPPE) ---
+def _parse_espn_events(events: list, league_id: int, league_name: str, now_utc: datetime, max_ahead_days: int = 14):
+    hist_map, up_map = {}, {}
+    limit_utc = now_utc + timedelta(days=max_ahead_days)
+
+    for ev in (events or []):
+        ev_id = str(ev.get("id") or "")
+        if not ev_id:
+            continue
+        comp = (ev.get("competitions") or [{}])[0]
+        comps = comp.get("competitors") or []
+        if len(comps) < 2:
+            continue
+        home = next((t for t in comps if t.get("homeAway") == "home"), comps[0])
+        away = next((t for t in comps if t.get("homeAway") == "away"), comps[1])
+        h_nm = home["team"].get("shortDisplayName") or home["team"].get("displayName", "Home")
+        a_nm = away["team"].get("shortDisplayName") or away["team"].get("displayName", "Away")
+        st_type = (comp.get("status") or {}).get("type") or {}
+        state = st_type.get("state", "pre")
+
+        if state == "post":
+            hist_map[ev_id] = (
+                ev_id, league_id, ev["date"], h_nm, a_nm,
+                int(_to_float(home.get("score"))), int(_to_float(away.get("score"))),
+            )
+        else:
+            try:
+                md = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+                if md > limit_utc:
+                    continue
+                lbl = "LIVE" if state == "in" else md.astimezone().strftime("%d/%m %H:%M")
+            except Exception:
+                lbl = st_type.get("shortDetail", "In programma")
+            up_map[ev_id] = (
+                ev_id, league_id, league_name, ev["date"], h_nm, a_nm, lbl,
+                0, 0, ev_id, str(home["team"].get("id") or ""), str(away["team"].get("id") or ""), "",
+            )
+    return hist_map, up_map
+
+
+def _fetch_espn_league_events(league_id: int, slug: str, league_name: str, hist_chunks: int = 4, ahead_chunks: int = 2):
+    """Interroga ESPN con blocchi validi da 7-14 giorni + scoreboard di default (risolve HTTP 400 su Süper Lig e Coppe)."""
+    now_utc = datetime.now(timezone.utc)
+    base_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
+    all_hist, all_up = {}, {}
+
+    # 1) Scoreboard di default (sempre valido, prende il turno attuale/imminente)
+    try:
+        r = requests.get(base_url, headers=HEADERS, timeout=9)
+        if r.status_code == 200:
+            h, u = _parse_espn_events(r.json().get("events") or [], league_id, league_name, now_utc)
+            all_hist.update(h)
+            all_up.update(u)
+    except Exception:
+        pass
+
+    # 2) Finestra futura in blocchi da 7 giorni (evita HTTP 400 sui range lunghi)
+    for c_idx in range(ahead_chunks):
+        d1 = (now_utc + timedelta(days=c_idx * 7)).strftime("%Y%m%d")
+        d2 = (now_utc + timedelta(days=(c_idx + 1) * 7)).strftime("%Y%m%d")
+        try:
+            r = requests.get(base_url, params={"dates": f"{d1}-{d2}", "limit": 100}, headers=HEADERS, timeout=9)
+            if r.status_code == 200:
+                h, u = _parse_espn_events(r.json().get("events") or [], league_id, league_name, now_utc)
+                all_hist.update(h)
+                all_up.update(u)
+        except Exception:
+            continue
+
+    # 3) Storico recente in blocchi da 14 giorni
+    for c_idx in range(hist_chunks):
+        d_end = (now_utc - timedelta(days=c_idx * 14 + 1)).strftime("%Y%m%d")
+        d_start = (now_utc - timedelta(days=(c_idx + 1) * 14)).strftime("%Y%m%d")
+        try:
+            r = requests.get(base_url, params={"dates": f"{d_start}-{d_end}", "limit": 100}, headers=HEADERS, timeout=9)
+            if r.status_code == 200:
+                h, u = _parse_espn_events(r.json().get("events") or [], league_id, league_name, now_utc)
+                all_hist.update(h)
+                all_up.update(u)
+        except Exception:
+            continue
+
+    if all_up or all_hist:
+        print(f"  [ESPN] {league_name} ({slug}): {len(all_hist)} storiche, {len(all_up)} in programma")
+    return league_id, list(all_hist.values()), list(all_up.values())
 
 
 def sync_football_data(force: bool = False):
@@ -444,13 +852,14 @@ def sync_football_data(force: bool = False):
         return {"skipped": True, "wait": int(SYNC_COOLDOWN - (now_ts - LAST_SYNC_TS))}
 
     LAST_SYNC_TS = now_ts
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Avvio sync Calcio...")
-    conn = sqlite3.connect(DB_PATH)
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] Avvio sync Calcio v12 (Top 5 + Süper Lig + UEFA + 6 Coppe)...")
+    conn = _db_conn()
     c = conn.cursor()
 
     now_utc = datetime.now(timezone.utc)
-    limit_utc = now_utc + timedelta(days=10)
+    limit_utc = now_utc + timedelta(days=14)
     tot_hist, tot_up = 0, 0
+    fd_synced_ids = set()
 
     if FOOTBALL_DATA_TOKEN:
         fd_headers = {"X-Auth-Token": FOOTBALL_DATA_TOKEN}
@@ -463,11 +872,13 @@ def sync_football_data(force: bool = False):
                 )
                 if r.status_code == 429:
                     print(f"[!] Rate limit 429 su {code}: mantengo i dati salvati.")
+                    fd_synced_ids.add(league_id)
                     continue
                 if r.status_code != 200:
                     print(f"[!] Errore FD {code}: HTTP {r.status_code}")
                     continue
 
+                fd_synced_ids.add(league_id)
                 c.execute("DELETE FROM v2_football_upcoming WHERE league_id = ?", (league_id,))
                 for m in r.json().get("matches", []):
                     st = m.get("status")
@@ -506,16 +917,39 @@ def sync_football_data(force: bool = False):
             except Exception as e:
                 print(f"[!] Errore sync {code}: {e}")
     else:
-        print("[i] Modalità senza API key: sincronizzazione campionati via feed pubblici ESPN.")
-        for lid in (135, 39, 140, 61, 2):
-            h_cnt, u_cnt = _sync_espn_league(c, lid, ESPN_SOCCER_SLUGS[lid], LEAGUE_NAMES[lid])
-            tot_hist += h_cnt
-            tot_up += u_cnt
+        print("[i] Modalità senza API key: sincronizzazione completa via ESPN pubblico.")
 
-    # Europa League sempre via ESPN
-    uel_h, uel_u = _sync_espn_league(c, 3, "uefa.europa", "Europa League")
-    tot_hist += uel_h
-    tot_up += uel_u
+    espn_jobs = []
+    for lid, slug in ESPN_SOCCER_SLUGS.items():
+        if lid in fd_synced_ids:
+            continue
+        if lid == 203:
+            espn_jobs.append((lid, slug, LEAGUE_NAMES[lid], 5, 2))  # Süper Lig: 70g storico + 14g future
+        elif lid in CUP_LEAGUE_IDS:
+            espn_jobs.append((lid, slug, LEAGUE_NAMES[lid], 2, 2))  # Coppe Nazionali: 28g + 14g future
+        elif lid == 3:
+            espn_jobs.append((lid, slug, LEAGUE_NAMES[lid], 4, 2))  # Europa League
+        else:
+            espn_jobs.append((lid, slug, LEAGUE_NAMES[lid], 5, 2))  # Fallback Top 5 senza token
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_fetch_espn_league_events, *job) for job in espn_jobs]
+        for f in futs:
+            lid, h_rows, u_rows = f.result()
+            c.execute("DELETE FROM v2_football_upcoming WHERE league_id = ?", (lid,))
+            for hr in h_rows:
+                c.execute("INSERT OR IGNORE INTO v2_football_history VALUES (?, ?, ?, ?, ?, ?, ?)", hr)
+                tot_hist += 1
+            for ur in u_rows:
+                c.execute(
+                    """
+                    INSERT OR REPLACE INTO v2_football_upcoming
+                    (fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id, espn_event_id, espn_home_id, espn_away_id, referee_name)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ur,
+                )
+                tot_up += 1
 
     conn.commit()
     conn.close()
@@ -525,11 +959,15 @@ def sync_football_data(force: bool = False):
     return {"skipped": False, "history": tot_hist, "upcoming": tot_up}
 
 
-# --- 3. STATISTICHE REALI SQUADRE ---
-def compute_league_tiers(conn):
-    rows = conn.execute("SELECT league_id, home_team, away_team, home_goals, away_goals FROM v2_football_history").fetchall()
+# --- 3. STATISTICHE SQUADRE CON SMORZAMENTO BAYESIANO & ELO ---
+def load_history_context(conn):
+    rows = conn.execute(
+        "SELECT league_id, home_team, away_team, home_goals, away_goals FROM v2_football_history"
+    ).fetchall()
     pts = {}
     for lid, h, a, hg, ag in rows:
+        if lid in CUP_LEAGUE_IDS:
+            continue
         pts.setdefault(lid, {})
         pts[lid].setdefault(h, 0)
         pts[lid].setdefault(a, 0)
@@ -541,54 +979,219 @@ def compute_league_tiers(conn):
             pts[lid][h] += 1
             pts[lid][a] += 1
 
-    tiers = {}
+    tiers, tiers_norm = {}, {}
     for lid, table in pts.items():
         ranked = sorted(table.items(), key=lambda x: x[1], reverse=True)
         n = max(len(ranked), 1)
         for idx, (team, _) in enumerate(ranked):
             ratio = idx / n
-            tiers[team] = "Big" if ratio < 0.30 else ("Medie" if ratio < 0.70 else "Piccole")
-    return tiers
+            tier = "Big" if ratio < 0.30 else ("Medie" if ratio < 0.70 else "Piccole")
+            tiers[team] = tier
+            tiers_norm[norm_text(team)] = tier
+    return rows, tiers, tiers_norm
 
 
-def get_venue_splits(conn, team: str, venue: str, tiers: dict):
+def bayesian_smooth(raw_sum: float, n: int, prior: float, k: float = 4.0) -> float:
+    if n <= 0:
+        return round(prior, 2)
+    return round((raw_sum + k * prior) / (n + k), 2)
+
+
+def get_venue_splits_from_rows(rows: list, team: str, venue: str, league_id: int, elo_data: dict, tiers: dict, tiers_norm: dict):
     if venue == "home":
-        rows = conn.execute(
-            "SELECT away_team, home_goals, away_goals FROM v2_football_history WHERE home_team = ?", (team,)
-        ).fetchall()
+        matched = [(lid, a, hg, ag) for lid, h, a, hg, ag in rows if h == team]
+        if len(matched) < 3:
+            matched = [(lid, a, hg, ag) for lid, h, a, hg, ag in rows if teams_match(h, team)]
     else:
-        rows = conn.execute(
-            "SELECT home_team, away_goals, home_goals FROM v2_football_history WHERE away_team = ?", (team,)
-        ).fetchall()
+        matched = [(lid, h, ag, hg) for lid, h, a, hg, ag in rows if a == team]
+        if len(matched) < 3:
+            matched = [(lid, h, ag, hg) for lid, h, a, hg, ag in rows if teams_match(a, team)]
 
     buckets = {"Tutte": [], "Big": [], "Medie": [], "Piccole": []}
-    for opp, gf, ga in rows:
-        t = tiers.get(opp, "Medie")
+    for m_lid, opp, gf, ga in matched:
+        t, _ = compute_auto_tier(opp, m_lid if m_lid not in CUP_LEAGUE_IDS else league_id, elo_data, tiers, tiers_norm)
         buckets["Tutte"].append((gf, ga))
         buckets[t].append((gf, ga))
 
-    def summarize(lst, is_home):
-        if not lst:
-            return {"gf": 1.50 if is_home else 1.15, "ga": 1.10 if is_home else 1.45, "n": 0}
-        gf = round(sum(x[0] for x in lst) / len(lst), 2)
-        ga = round(sum(x[1] for x in lst) / len(lst), 2)
-        return {"gf": gf, "ga": ga, "n": len(lst)}
-
     is_h = venue == "home"
-    return {k: summarize(v, is_h) for k, v in buckets.items()}
+    prior_gf = 1.48 if is_h else 1.16
+    prior_ga = 1.14 if is_h else 1.46
+
+    def summarize(lst):
+        n = len(lst)
+        if n == 0:
+            return {"gf": prior_gf, "ga": prior_ga, "gf_raw": prior_gf, "ga_raw": prior_ga, "n": 0}
+        sum_gf = sum(x[0] for x in lst)
+        sum_ga = sum(x[1] for x in lst)
+        return {
+            "gf": bayesian_smooth(sum_gf, n, prior_gf, k=4.0),
+            "ga": bayesian_smooth(sum_ga, n, prior_ga, k=4.0),
+            "gf_raw": round(sum_gf / n, 2),
+            "ga_raw": round(sum_ga / n, 2),
+            "n": n,
+        }
+
+    return {k: summarize(v) for k, v in buckets.items()}
 
 
-# --- 4. ARBITRI (API APERTE + SOFASCORE + ARCHIVIO) & EX ---
-def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, home_name: str, away_name: str, espn_event_id: str):
-    """Cerca l'arbitro ufficiale su API senza blocchi Cloudflare (Football-Data singolo match + ESPN)."""
-    ck = f"open_ref_v9_{fixture_id}"
-    cached = cache_get(ck, 7200)
+def compute_match_xg(h_split: dict, a_split: dict, h_elo: float, a_elo: float, league_id: int):
+    """Combina split smorzati Casa/Trasferta con correzione Elo (evita xG irreali su campioni piccoli/UEFA)."""
+    base_h = (h_split["gf"] + a_split["ga"]) / 2.0
+    base_a = (a_split["gf"] + h_split["ga"]) / 2.0
+
+    min_n = min(h_split.get("n", 0), a_split.get("n", 0))
+    # Peso Elo massimo in coppe europee o quando il campione storico è basso
+    elo_weight = 1.0 if league_id in (2, 3) else max(0.30, 1.0 - min_n / 10.0)
+    elo_diff = (h_elo - a_elo)
+
+    mult_h = 1.0 + elo_weight * max(-0.28, min(0.32, elo_diff / 900.0))
+    mult_a = 1.0 + elo_weight * max(-0.28, min(0.32, -elo_diff / 900.0))
+
+    xg_h = round(max(0.45, min(3.25, base_h * mult_h)), 2)
+    xg_a = round(max(0.40, min(3.15, base_a * mult_a)), 2)
+    return xg_h, xg_a
+
+
+# --- 4. MOTORE ARBITRI 3-LIVELLI ---
+def _extract_uefa_ref_name(m: dict) -> str:
+    for rf in (m.get("referees") or []):
+        role = str(rf.get("role") or rf.get("type") or "").upper()
+        if role in ("REFEREE", "MAIN_REFEREE", ""):
+            person = rf.get("person") or rf
+            tr = (person.get("translations") or {}).get("name") or {}
+            nm = tr.get("EN") or person.get("internationalName") or person.get("name") or rf.get("name")
+            if nm:
+                return str(nm).strip()
+    return ""
+
+
+def find_referee_from_uefa_api(league_id: int, dt_iso: str, home_name: str, away_name: str) -> str:
+    if league_id not in (2, 3):
+        return ""
+    comp_id = 1 if league_id == 2 else 14
+    try:
+        dt = datetime.fromisoformat(dt_iso.replace("Z", "+00:00"))
+    except Exception:
+        dt = datetime.now(timezone.utc)
+
+    d_from = (dt - timedelta(days=2)).strftime("%Y-%m-%d")
+    d_to = (dt + timedelta(days=2)).strftime("%Y-%m-%d")
+    ck = f"uefa_v12_{comp_id}_{d_from}_{d_to}"
+    matches = cache_get(ck, 3600)
+
+    if matches is None:
+        matches = []
+        try:
+            r = requests.get(
+                "https://match.uefa.com/v5/matches",
+                params={"competitionId": comp_id, "fromDate": d_from, "toDate": d_to, "limit": 50, "offset": 0},
+                headers=HEADERS,
+                timeout=9,
+            )
+            if r.status_code == 200 and isinstance(r.json(), list):
+                for m in r.json():
+                    ht, at = m.get("homeTeam") or {}, m.get("awayTeam") or {}
+                    h_tr = (ht.get("translations") or {}).get("displayName") or {}
+                    a_tr = (at.get("translations") or {}).get("displayName") or {}
+                    matches.append({
+                        "home": ht.get("internationalName") or h_tr.get("EN") or "",
+                        "away": at.get("internationalName") or a_tr.get("EN") or "",
+                        "ref": _extract_uefa_ref_name(m),
+                    })
+                if matches:
+                    cache_set(ck, matches)
+        except Exception as e:
+            print(f"[UEFA API] Errore {comp_id}: {e}")
+
+    for m in (matches or []):
+        if teams_match(home_name, m["home"]) and teams_match(away_name, m["away"]):
+            if m["ref"]:
+                print(f"[UEFA API] Arbitro trovato per {home_name} vs {away_name}: {m['ref']}")
+            return m["ref"]
+    return ""
+
+
+def scrape_worldfootball_referee(ref_name: str, league_id: int):
+    if not ref_name:
+        return None
+    slug = unicodedata.normalize("NFKD", ref_name).encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9\s-]", "", slug).strip()
+    slug = re.sub(r"\s+", "-", slug)
+    if not slug or "-" not in slug:
+        return None
+
+    ck = f"wf_ref_v12_{slug}_{league_id}"
+    cached = cache_get(ck, 86400 * 14)
     if cached is not None:
-        return cached.get("name", "")
+        return cached if cached.get("ok") else None
+
+    comp_keywords = {
+        135: ("serie a",), 39: ("premier league",), 140: ("primera division", "la liga", "laliga"),
+        78: ("bundesliga",), 61: ("ligue 1",), 203: ("süper lig", "super lig", "sueperlig"),
+        2: ("champions league",), 3: ("europa league",),
+        137: ("coppa italia",), 143: ("copa del rey",), 45: ("fa cup",),
+        48: ("league cup", "efl cup"), 81: ("dfb-pokal", "dfb pokal"), 66: ("coupe de france",),
+    }.get(league_id, ())
+
+    try:
+        r = requests.get(f"https://www.worldfootball.net/referee_summary/{slug}/", headers=HEADERS, timeout=8)
+        if r.status_code != 200 or "<table" not in r.text.lower():
+            cache_set(ck, {"ok": False})
+            return None
+
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
+        tot_games, tot_yc, comp_games, comp_yc = 0, 0, 0, 0
+
+        for row_html in rows:
+            cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", c).strip()) for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, flags=re.S | re.I)]
+            if len(cells) < 4:
+                continue
+            nums = [int(c) for c in cells if re.fullmatch(r"\d+", c)]
+            if len(nums) < 2:
+                continue
+            g, yc = nums[0], nums[1]
+            if g <= 0 or g > 1500 or yc > g * 12:
+                continue
+            row_txt = " ".join(cells).lower()
+            if "total" in row_txt or "gesamt" in row_txt or "totale" in row_txt:
+                if g > tot_games:
+                    tot_games, tot_yc = g, yc
+                continue
+            if any(k in row_txt for k in comp_keywords):
+                comp_games += g
+                comp_yc += yc
+            if tot_games == 0 and any(w in row_txt for w in ("league", "liga", "lig", "serie", "cup", "pokal", "coppa", "coupe")):
+                tot_games += g
+                tot_yc += yc
+
+        if tot_games >= 3:
+            ov = round(tot_yc / tot_games, 2)
+            cp = round(comp_yc / comp_games, 2) if comp_games >= 2 else None
+            if 1.5 <= ov <= 9.0:
+                res = {
+                    "ok": True, "overall_avg": ov, "overall_games": tot_games,
+                    "comp_avg": cp if (cp and 1.5 <= cp <= 9.0) else None, "comp_games": comp_games,
+                }
+                cache_set(ck, res)
+                return res
+    except Exception:
+        pass
+
+    cache_set(ck, {"ok": False})
+    return None
+
+
+def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, home_name: str, away_name: str, espn_event_id: str):
+    ck = f"open_ref_v12_{fixture_id}"
+    cached = cache_get(ck, 3600)
+    if cached is not None and cached.get("name"):
+        return cached["name"]
 
     ref_name = ""
+    if league_id in (2, 3):
+        ref_name = find_referee_from_uefa_api(league_id, dt_iso, home_name, away_name)
 
-    if league_id != 3 and FOOTBALL_DATA_TOKEN and fixture_id.isdigit():
+    if not ref_name and league_id in {135, 39, 140, 78, 61, 2} and FOOTBALL_DATA_TOKEN and fixture_id.isdigit():
         try:
             r = requests.get(
                 f"https://api.football-data.org/v4/matches/{fixture_id}",
@@ -617,8 +1220,7 @@ def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, ho
                 if rs.status_code == 200:
                     for ev in (rs.json().get("events") or []):
                         comps = (ev.get("competitions") or [{}])[0].get("competitors") or []
-                        names = [c.get("team", {}).get("displayName", "") + " " + c.get("team", {}).get("shortDisplayName", "") for c in comps]
-                        joined = " | ".join(names)
+                        joined = " | ".join(c.get("team", {}).get("displayName", "") + " " + c.get("team", {}).get("shortDisplayName", "") for c in comps)
                         if teams_match(home_name, joined) and teams_match(away_name, joined):
                             ev_id = str(ev.get("id") or "")
                             break
@@ -640,12 +1242,13 @@ def find_referee_from_open_apis(fixture_id: str, league_id: int, dt_iso: str, ho
             except Exception:
                 pass
 
-    cache_set(ck, {"name": ref_name})
+    if ref_name:
+        cache_set(ck, {"name": ref_name})
     return ref_name
 
 
 def find_sofascore_event(match_date_iso: str, home_name: str, away_name: str):
-    if time.time() < SOFA_BLOCKED_UNTIL:
+    if not HAS_PLAYWRIGHT and time.time() < SOFA_BLOCKED_UNTIL:
         return None
     try:
         dt = datetime.fromisoformat(match_date_iso.replace("Z", "+00:00"))
@@ -654,10 +1257,10 @@ def find_sofascore_event(match_date_iso: str, home_name: str, away_name: str):
         dates_to_check = [datetime.now().strftime("%Y-%m-%d")]
 
     for d_str in dates_to_check:
-        ck = f"sofa_sched_v9_{d_str}"
+        ck = f"sofa_sched_v12_{d_str}"
         events = cache_get(ck, 7200)
         if events is None:
-            data = sofascore_get(f"/sport/football/scheduled-events/{d_str}", timeout=10)
+            data = sofascore_get(f"/sport/football/scheduled-events/{d_str}", timeout=12)
             raw_evs = (data or {}).get("events") or []
             events = [
                 {
@@ -686,31 +1289,28 @@ def find_sofascore_event(match_date_iso: str, home_name: str, away_name: str):
 
 
 def _count_event_yellows_sofa(ev_id: int):
-    data = sofascore_get(f"/event/{ev_id}/incidents", timeout=6)
+    data = sofascore_get(f"/event/{ev_id}/incidents", timeout=8)
     if not data:
         return None
-    yc = 0
-    for inc in (data.get("incidents") or []):
-        if inc.get("incidentType") == "card" and inc.get("incidentClass") in ("yellow", "yellowRed"):
-            yc += 1
-    return yc
+    return sum(
+        1 for inc in (data.get("incidents") or [])
+        if inc.get("incidentType") == "card" and inc.get("incidentClass") in ("yellow", "yellowRed")
+    )
 
 
 def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_name: str, espn_event_id: str):
     base_avg = LEAGUE_AVG_YELLOWS.get(league_id, 4.30)
     ref_name = (fd_ref_name or "").strip()
     ref_id = None
-    overall_avg = None
-    comp_avg = None
-    overall_games = 0
-    comp_games = 0
+    overall_avg, comp_avg = None, None
+    overall_games, comp_games = 0, 0
     source = "Media Competizione"
 
     if sofa_ev and sofa_ev.get("event_id"):
-        ck_ev = f"sofa_ev_detail_v9_{sofa_ev['event_id']}"
+        ck_ev = f"sofa_ev_detail_v12_{sofa_ev['event_id']}"
         ev_data = cache_get(ck_ev, 7200)
         if ev_data is None:
-            ev_data = sofascore_get(f"/event/{sofa_ev['event_id']}", timeout=8)
+            ev_data = sofascore_get(f"/event/{sofa_ev['event_id']}", timeout=10)
             if ev_data:
                 cache_set(ck_ev, ev_data)
 
@@ -721,7 +1321,7 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
             g = int(ref.get("games") or 0)
             yc = int(ref.get("yellowCards") or 0)
             if g == 0 and ref_id:
-                rdata = sofascore_get(f"/referee/{ref_id}", timeout=6)
+                rdata = sofascore_get(f"/referee/{ref_id}", timeout=8)
                 robj = (rdata or {}).get("referee") or {}
                 g = int(robj.get("games") or 0)
                 yc = int(robj.get("yellowCards") or 0)
@@ -731,15 +1331,15 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
                 source = "Sofascore Live"
 
         if ref_id and sofa_ev.get("ut_id"):
-            ck_rc = f"sofa_ref_comp_v9_{ref_id}_{sofa_ev['ut_id']}"
+            ck_rc = f"sofa_ref_comp_v12_{ref_id}_{sofa_ev['ut_id']}"
             rc_cached = cache_get(ck_rc, 86400 * 7)
             if rc_cached is not None:
                 comp_avg = rc_cached.get("comp_avg")
                 comp_games = rc_cached.get("comp_games", 0)
             else:
                 ut_ids_matched = []
-                for page in (0, 1):
-                    ev_hist = sofascore_get(f"/referee/{ref_id}/events/last/{page}", timeout=7)
+                for page_idx in (0, 1):
+                    ev_hist = sofascore_get(f"/referee/{ref_id}/events/last/{page_idx}", timeout=8)
                     for e in ((ev_hist or {}).get("events") or []):
                         st_type = (e.get("status") or {}).get("type", "")
                         e_ut = ((e.get("tournament") or {}).get("uniqueTournament") or {}).get("id")
@@ -748,30 +1348,37 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
                     if len(ut_ids_matched) >= 6:
                         break
                 if ut_ids_matched:
-                    cards_list = []
-                    with ThreadPoolExecutor(max_workers=4) as ex:
-                        futs = [ex.submit(_count_event_yellows_sofa, eid) for eid in ut_ids_matched[:6]]
-                        for f in futs:
-                            val = f.result()
-                            if val is not None:
-                                cards_list.append(val)
+                    cards_list = [v for v in (_count_event_yellows_sofa(eid) for eid in ut_ids_matched[:6]) if v is not None]
                     if cards_list:
                         comp_avg = round(sum(cards_list) / len(cards_list), 2)
                         comp_games = len(cards_list)
                 cache_set(ck_rc, {"comp_avg": comp_avg, "comp_games": comp_games})
 
     if ref_name and (overall_avg is None or comp_avg is None):
+        wf = scrape_worldfootball_referee(ref_name, league_id)
+        if wf:
+            if overall_avg is None and wf.get("overall_avg"):
+                overall_avg = wf["overall_avg"]
+                overall_games = wf.get("overall_games", 0)
+                source = "UEFA/Open API + WorldFootball"
+            if comp_avg is None and wf.get("comp_avg"):
+                comp_avg = wf["comp_avg"]
+                comp_games = wf.get("comp_games", 0)
+
+    if ref_name and (overall_avg is None or comp_avg is None):
         rn = norm_text(ref_name)
         db_hit = REFEREE_DB.get(rn)
         if not db_hit:
+            parts = rn.split()
+            surname = parts[-1] if parts else ""
             for k, v in REFEREE_DB.items():
-                if k in rn or rn in k or (rn.split() and rn.split()[-1] in k.split()):
+                if k in rn or rn in k or (len(surname) >= 4 and surname in k.split()):
                     db_hit = v
                     break
         if db_hit:
             if overall_avg is None:
                 overall_avg = db_hit["overall"]
-                source = "Archivio Arbitri (UEFA/Top 5)"
+                source = "Designazione Ufficiale + Archivio Arbitri"
             if comp_avg is None:
                 comp_avg = db_hit["uefa"] if league_id in (2, 3) else db_hit["dom"]
 
@@ -802,16 +1409,16 @@ def get_referee_profile(league_id: int, league_name: str, sofa_ev: dict, fd_ref_
 
 
 def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, sofa_event_id: int = None, side: str = "home"):
-    if not sofa_team_id or time.time() < SOFA_BLOCKED_UNTIL:
+    if not sofa_team_id or (not HAS_PLAYWRIGHT and time.time() < SOFA_BLOCKED_UNTIL):
         return {}, []
-    ck = f"sofa_tstats_v9_{sofa_team_id}_{ut_id}_{season_id}"
+    ck = f"sofa_tstats_v12_{sofa_team_id}_{ut_id}_{season_id}"
     cached = cache_get(ck, 21600)
     if cached is not None:
         return cached["stats_by_name"], cached["lineup_names"]
 
     lineup_names, candidate_ids = [], []
     if sofa_event_id:
-        ln = sofascore_get(f"/event/{sofa_event_id}/lineups", timeout=6)
+        ln = sofascore_get(f"/event/{sofa_event_id}/lineups", timeout=8)
         side_blk = (ln or {}).get(side) or {}
         for pl in (side_blk.get("players") or []):
             if not pl.get("substitute"):
@@ -821,7 +1428,7 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
                     candidate_ids.append((pobj["id"], pobj["name"], pobj.get("position", "")))
 
     if len(candidate_ids) < 11:
-        pl_data = sofascore_get(f"/team/{sofa_team_id}/players", timeout=6)
+        pl_data = sofascore_get(f"/team/{sofa_team_id}/players", timeout=8)
         seen_ids = {x[0] for x in candidate_ids}
         for item in ((pl_data or {}).get("players") or []):
             pobj = item.get("player") or {}
@@ -830,27 +1437,28 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
                 candidate_ids.append((pid, pobj.get("name", ""), pobj.get("position", "")))
                 seen_ids.add(pid)
 
-    def pull_player_stat(pid, pname, ppos):
+    stats_by_name = {}
+    for pid, pname, ppos in candidate_ids[:14]:
         st = None
         if ut_id and season_id:
-            d = sofascore_get(f"/player/{pid}/unique-tournament/{ut_id}/season/{season_id}/statistics/overall", timeout=5)
+            d = sofascore_get(f"/player/{pid}/unique-tournament/{ut_id}/season/{season_id}/statistics/overall", timeout=6)
             st = (d or {}).get("statistics")
         if not st or int(st.get("appearances") or 0) < 2:
-            seasons = sofascore_get(f"/player/{pid}/statistics/seasons", timeout=5)
+            seasons = sofascore_get(f"/player/{pid}/statistics/seasons", timeout=6)
             for grp in ((seasons or {}).get("uniqueTournamentSeasons") or [])[:2]:
                 u = (grp.get("uniqueTournament") or {}).get("id")
                 ss = grp.get("seasons") or []
                 if u and ss:
-                    d2 = sofascore_get(f"/player/{pid}/unique-tournament/{u}/season/{ss[0].get('id')}/statistics/overall", timeout=5)
+                    d2 = sofascore_get(f"/player/{pid}/unique-tournament/{u}/season/{ss[0].get('id')}/statistics/overall", timeout=6)
                     st2 = (d2 or {}).get("statistics")
                     if st2 and int(st2.get("appearances") or 0) > int((st or {}).get("appearances") or 0):
                         st = st2
                         if int(st.get("appearances") or 0) >= 4:
                             break
         if not st or int(st.get("appearances") or 0) == 0:
-            return None
+            continue
         apps = int(st.get("appearances") or 1)
-        return {
+        res = {
             "sofa_id": pid, "name": pname, "surname": norm_text(pname.split()[-1]), "role": map_role(ppos),
             "apps": apps, "starts": int(st.get("matchesStarted") or apps),
             "goals": int(st.get("goals") or 0), "cards": int(st.get("yellowCards") or 0),
@@ -859,15 +1467,8 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
             "saves": _to_float(st.get("saves")), "goals_conceded": _to_float(st.get("goalsConceded")),
             "clean_sheets": int(st.get("cleanSheet") or 0),
         }
-
-    stats_by_name = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = [ex.submit(pull_player_stat, pid, nm, pos) for pid, nm, pos in candidate_ids[:16]]
-        for f in futs:
-            res = f.result()
-            if res:
-                stats_by_name[norm_text(res["name"])] = res
-                stats_by_name[res["surname"]] = res
+        stats_by_name[norm_text(res["name"])] = res
+        stats_by_name[res["surname"]] = res
 
     if stats_by_name or lineup_names:
         cache_set(ck, {"stats_by_name": stats_by_name, "lineup_names": lineup_names})
@@ -875,21 +1476,20 @@ def fetch_sofascore_team_stats(sofa_team_id: int, ut_id: int, season_id: int, so
 
 
 def check_player_is_ex(player_name: str, opp_team_name: str, sofa_pid=None) -> bool:
-    p_key = norm_text(player_name)
-    o_key = norm_text(opp_team_name)
+    p_key, o_key = norm_text(player_name), norm_text(opp_team_name)
     if not p_key or not o_key:
         return False
 
-    ck = f"player_past_teams_v9_{p_key}"
+    ck = f"player_past_teams_v10_{p_key}"
     past_teams = cache_get(ck, 86400 * 30)
 
     if past_teams is None:
-        if time.time() < SOFA_BLOCKED_UNTIL:
+        if not HAS_PLAYWRIGHT and time.time() < SOFA_BLOCKED_UNTIL:
             return False
         past_teams = []
         pid = sofa_pid
         if not pid:
-            sr = sofascore_get(f"/search/all?q={requests.utils.quote(player_name)}", timeout=5)
+            sr = sofascore_get(f"/search/all?q={requests.utils.quote(player_name)}", timeout=6)
             for res in ((sr or {}).get("results") or []):
                 if res.get("type") == "player":
                     ent = res.get("entity") or {}
@@ -897,7 +1497,7 @@ def check_player_is_ex(player_name: str, opp_team_name: str, sofa_pid=None) -> b
                         pid = ent.get("id")
                         break
         if pid:
-            th = sofascore_get(f"/player/{pid}/transfer-history", timeout=5)
+            th = sofascore_get(f"/player/{pid}/transfer-history", timeout=6)
             for tr in ((th or {}).get("transferHistory") or []):
                 for side_k in ("transferFrom", "transferTo"):
                     tn = (tr.get(side_k) or {}).get("name")
@@ -908,7 +1508,7 @@ def check_player_is_ex(player_name: str, opp_team_name: str, sofa_pid=None) -> b
     return any(teams_match(t, opp_team_name) for t in (past_teams or []))
 
 
-# --- 5. RICERCA SQUADRE & LOG PARTITA-PER-PARTITA ESPN ---
+# --- 5. RICERCA SQUADRE & TABELLINI REALI DI SQUADRA + GIOCATORI (ESPN OPTA) ---
 def get_espn_teams_for_league(slug: str):
     ck = f"espn_teams_v4_{slug}"
     cached = cache_get(ck, 86400 * 7)
@@ -1008,18 +1608,26 @@ def get_team_domestic_slug(slug: str, team_id: str):
 
 def find_espn_team_sources(team_name: str, league_id: int, known_espn_id: str = ""):
     primary_slug = ESPN_SOCCER_SLUGS.get(league_id, "uefa.europa")
+    dom_from_cup = CUP_TO_DOMESTIC_SLUG.get(league_id, "")
     tid = str(known_espn_id or "").strip() or None
     found_slug = primary_slug if tid else None
 
     if not tid:
         target = norm_text(team_name)
-        tid = match_team_in_list(target, get_espn_teams_for_league(primary_slug))
-        if tid:
-            found_slug = primary_slug
+        for s in ([primary_slug] + ([dom_from_cup] if dom_from_cup else [])):
+            tid = match_team_in_list(target, get_espn_teams_for_league(s))
+            if tid:
+                found_slug = s
+                break
 
     if not tid:
         target = norm_text(team_name)
-        for s in ("uefa.europa", "uefa.champions", "uefa.europa.conf", "ita.1", "eng.1", "esp.1", "fra.1", "ger.1", "ned.1", "por.1", "tur.1", "bel.1", "gre.1", "sco.1"):
+        extra_slugs = (
+            "ita.1", "eng.1", "esp.1", "ger.1", "fra.1", "tur.1",
+            "uefa.europa", "uefa.champions", "ned.1", "por.1", "bel.1",
+            "gre.1", "sco.1", "nor.1", "swe.1", "den.1", "aut.1", "sui.1", "cze.1",
+        )
+        for s in extra_slugs:
             if s == primary_slug:
                 continue
             tid = match_team_in_list(target, get_espn_teams_for_league(s))
@@ -1029,7 +1637,7 @@ def find_espn_team_sources(team_name: str, league_id: int, known_espn_id: str = 
 
     if not tid:
         tid, search_slug = search_espn_team_global(team_name)
-        found_slug = search_slug or primary_slug
+        found_slug = search_slug or dom_from_cup or primary_slug
 
     if not tid:
         return None, []
@@ -1039,18 +1647,47 @@ def find_espn_team_sources(team_name: str, league_id: int, known_espn_id: str = 
         slugs.append("uefa.champions")
     elif league_id == 3:
         slugs.extend(["uefa.europa", "uefa.europa.conf"])
+    if dom_from_cup and dom_from_cup not in slugs:
+        slugs.append(dom_from_cup)
     if found_slug and found_slug not in slugs:
         slugs.append(found_slug)
 
-    dom_slug = get_team_domestic_slug(found_slug or primary_slug, tid)
+    dom_slug = get_team_domestic_slug(dom_from_cup or found_slug or primary_slug, tid)
     if dom_slug and dom_slug not in slugs:
         slugs.append(dom_slug)
 
     return tid, slugs[:4]
 
 
+def _extract_espn_team_stat_block(team_blk: dict) -> dict:
+    """Estrae Tiri, Tiri in porta, Parate, Falli, Fuorigioco, Corner e Gialli reali dal boxscore di squadra ESPN."""
+    m = {}
+    for st in (team_blk.get("statistics") or []):
+        nm = (st.get("name") or "").lower()
+        lbl = (st.get("label") or "").lower()
+        val = _to_float(st.get("displayValue", st.get("value", 0)))
+        if nm:
+            m[nm] = val
+        if lbl:
+            m[lbl] = val
+
+    shots = m.get("totalshots", m.get("shots", m.get("shotssummary", 0.0)))
+    sot = m.get("shotsontarget", m.get("shots on goal", 0.0))
+    saves = m.get("saves", 0.0)
+    fouls = m.get("foulscommitted", m.get("fouls", 0.0))
+    offsides = m.get("offsides", m.get("offside", 0.0))
+    corners = m.get("woncorners", m.get("corners", m.get("cornerkicks", 0.0)))
+    yellows = m.get("yellowcards", m.get("yellow cards", 0.0))
+    poss = m.get("possessionpct", m.get("possession", 50.0))
+    return {
+        "shots": shots, "sot": sot, "saves": saves, "fouls": fouls,
+        "offsides": offsides, "corners": corners, "yellows": yellows, "poss": poss,
+    }
+
+
 def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
-    ck = f"espn_box_v6_{event_id}_{team_id}"
+    """Scarica sia i tabellini individuali Opta sia le statistiche REALI di squadra (fatti + concessi)."""
+    ck = f"espn_box_v12_{event_id}_{team_id}"
     cached = cache_get(ck, 86400 * 7)
     if cached is not None:
         return cached
@@ -1074,17 +1711,41 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
             return None
 
         data = r.json()
-        team_ga = 0
+        team_gf, team_ga = 0, 0
+        venue = "home"
+        opp_name = ""
         comps = (data.get("header") or {}).get("competitions") or []
         if comps:
             for c_item in (comps[0].get("competitors") or []):
                 cid = str(c_item.get("id") or (c_item.get("team") or {}).get("id") or "")
-                if cid and cid != str(team_id):
-                    team_ga = int(_to_float(c_item.get("score")))
+                sc = int(_to_float(c_item.get("score")))
+                if cid == str(team_id):
+                    team_gf = sc
+                    venue = c_item.get("homeAway", "home")
+                elif cid:
+                    team_ga = sc
+                    opp_name = (c_item.get("team") or {}).get("shortDisplayName") or (c_item.get("team") or {}).get("displayName", "")
+
+        # Statistiche REALI di squadra (target vs avversaria)
+        team_stats, opp_stats = None, None
+        for tb in ((data.get("boxscore") or {}).get("teams") or []):
+            tbid = str((tb.get("team") or {}).get("id") or "")
+            parsed = _extract_espn_team_stat_block(tb)
+            if tbid == str(team_id):
+                team_stats = parsed
+            elif tbid:
+                opp_stats = parsed
 
         ke_yc, ke_goals = {}, {}
+        team_yc_ke, opp_yc_ke = 0, 0
         for ke in (data.get("keyEvents") or []):
             t_txt = ((ke.get("type") or {}).get("text") or "").lower()
+            k_tid = str(((ke.get("team") or {}).get("id")) or "")
+            if "yellow card" in t_txt:
+                if k_tid == str(team_id):
+                    team_yc_ke += 1
+                elif k_tid:
+                    opp_yc_ke += 1
             parts = ke.get("participants") or []
             if not parts:
                 continue
@@ -1096,16 +1757,23 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
             elif "goal" in t_txt and "own goal" not in t_txt:
                 ke_goals[aid] = ke_goals.get(aid, 0) + 1
 
+        if team_stats is not None:
+            team_stats["goals"] = float(team_gf)
+            if team_stats["yellows"] == 0 and team_yc_ke > 0:
+                team_stats["yellows"] = float(team_yc_ke)
+        if opp_stats is not None:
+            opp_stats["goals"] = float(team_ga)
+            if opp_stats["yellows"] == 0 and opp_yc_ke > 0:
+                opp_stats["yellows"] = float(opp_yc_ke)
+
         target_roster = None
         for r_blk in (data.get("rosters") or []):
             if str((r_blk.get("team") or {}).get("id") or "") == str(team_id):
                 target_roster = r_blk.get("roster") or []
                 break
-        if not target_roster:
-            return None
 
-        tot_f, tot_sh = 0.0, 0.0
-        for pl in target_roster:
+        tot_f, tot_sh, tot_sv, tot_yc_pl = 0.0, 0.0, 0.0, 0
+        for pl in (target_roster or []):
             ath = pl.get("athlete") or {}
             pid = str(ath.get("id") or "")
             name = ath.get("displayName") or ath.get("fullName") or ""
@@ -1152,13 +1820,27 @@ def fetch_event_boxscore(event_id: str, slug: str, team_id: str):
 
             tot_f += fc + fs
             tot_sh += sh
+            tot_sv += sv
+            tot_yc_pl += yc
             players.append({
                 "pid": pid or norm_text(name), "name": name, "role": role, "pos_raw": pos_raw,
                 "starter": starter, "fc": fc, "fs": fs, "sh": sh, "sot": sot, "yc": yc, "gl": gl, "sv": sv, "ga": ga,
             })
 
-        res = {"event_id": event_id, "slug": slug, "has_fouls": tot_f > 0, "has_shots": tot_sh > 0, "players": players}
-        if players:
+        # Fallback: se ESPN boxscore.teams non riportava parate o gialli ma li abbiamo dai giocatori
+        if team_stats is not None:
+            if team_stats["saves"] == 0 and tot_sv > 0:
+                team_stats["saves"] = tot_sv
+            if team_stats["yellows"] == 0 and tot_yc_pl > 0:
+                team_stats["yellows"] = float(tot_yc_pl)
+
+        res = {
+            "event_id": event_id, "slug": slug, "venue": venue, "opp_name": opp_name,
+            "has_fouls": tot_f > 0, "has_shots": tot_sh > 0,
+            "team_stats": team_stats, "opp_stats": opp_stats,
+            "players": players,
+        }
+        if players or team_stats:
             cache_set(ck, res)
             return res
     except Exception:
@@ -1221,14 +1903,18 @@ def fetch_raw_espn_roster(slug: str, team_id: str):
     return players
 
 
-def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str = "", sofa_ev: dict = None, side: str = "home"):
+def get_team_player_analytics(
+    team_name: str, league_id: int, known_espn_id: str = "",
+    sofa_ev: dict = None, side: str = "home",
+    elo_data: dict = None, fallback_tiers: dict = None, fallback_tiers_norm: dict = None
+):
     tid, slugs = find_espn_team_sources(team_name, league_id, known_espn_id)
     sofa_tid = (sofa_ev or {}).get(f"{side}_id") if sofa_ev else None
 
-    ck = f"team_logs_v9_{tid or norm_text(team_name)}_{league_id}_{sofa_tid or 0}"
+    ck = f"team_logs_v12_{tid or norm_text(team_name)}_{league_id}_{sofa_tid or 0}"
     cached = cache_get(ck, 21600)
     if cached is not None:
-        return cached["players"], cached["source_lbl"], cached["sofa_lineup"]
+        return cached["players"], cached["source_lbl"], cached["sofa_lineup"], cached.get("team_logs", [])
 
     boxscores = []
     if tid:
@@ -1256,9 +1942,8 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
                 continue
 
         all_evs = sorted(events_map.values(), key=lambda x: x["date"], reverse=True)
-        euro_evs = [e for e in all_evs if "uefa." in e["slug"]][:6]
-        other_evs = [e for e in all_evs if e not in euro_evs][:5]
-        chosen_evs = sorted(euro_evs + other_evs, key=lambda x: x["date"], reverse=True)[:9]
+        # Prende fino a 12 partite reali (mix casa/trasferta + campionato nazionale per club extra-Top 5)
+        chosen_evs = all_evs[:12]
 
         if chosen_evs:
             with ThreadPoolExecutor(max_workers=6) as ex:
@@ -1269,7 +1954,25 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
                         boxscores.append(bx)
 
     p_map = {}
+    team_logs = []
     for bx in boxscores:
+        if bx.get("team_stats") and bx.get("opp_stats"):
+            ts = bx["team_stats"]
+            os_ = bx["opp_stats"]
+            # Verifica che il tabellino contenga almeno tiri o falli reali
+            if ts["shots"] > 0 or ts["fouls"] > 0 or os_["shots"] > 0:
+                opp_tier, _ = compute_auto_tier(
+                    bx.get("opp_name", ""), league_id, elo_data or {},
+                    fallback_tiers or {}, fallback_tiers_norm or {},
+                )
+                team_logs.append({
+                    "venue": bx.get("venue", "home"),
+                    "opp_name": bx.get("opp_name", ""),
+                    "opp_tier": opp_tier,
+                    "for": ts,
+                    "against": os_,
+                })
+
         for pl in bx["players"]:
             pid = pl["pid"]
             if pid not in p_map:
@@ -1335,7 +2038,7 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
 
     tracked_f = sum(1 for b in boxscores if b["has_fouls"])
     sofa_lineup, used_sofa = [], False
-    if sofa_tid and (league_id == 3 or tracked_f < 2 or len(p_map) < 8):
+    if sofa_tid and (league_id in (3, 203) or league_id in CUP_LEAGUE_IDS or tracked_f < 2 or len(p_map) < 8):
         sofa_stats, sofa_lineup = fetch_sofascore_team_stats(
             sofa_tid, sofa_ev.get("ut_id"), sofa_ev.get("season_id"), sofa_ev.get("event_id"), side,
         )
@@ -1399,8 +2102,6 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
         s_div = max(p["shots_apps"], 1)
         logs = p["logs"]
         recent_5 = logs[:5]
-        rec_goals = sum(g["gl"] for g in recent_5)
-        rec_sot = sum(g["sot"] for g in recent_5)
 
         out.append({
             "pid": p["pid"], "sofa_id": p.get("sofa_id"), "name": p["name"], "surname": p["surname"],
@@ -1415,7 +2116,9 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
             "saves_avg": round(p["saves"] / div, 2),
             "ga_avg": round(p["goals_conceded"] / div, 2),
             "clean_sheets": p["clean_sheets"],
-            "recent_goals": rec_goals, "recent_sot": round(rec_sot, 1), "recent_games": len(recent_5),
+            "recent_goals": sum(g["gl"] for g in recent_5),
+            "recent_sot": round(sum(g["sot"] for g in recent_5), 1),
+            "recent_games": len(recent_5),
             "fouls_tracked": p["fouls_apps"] > 0, "data_real": apps > 0, "probable": False,
             "delays": {
                 "card": calc_streak(logs, lambda g: g["yc"] >= 1),
@@ -1435,9 +2138,90 @@ def get_team_player_analytics(team_name: str, league_id: int, known_espn_id: str
         parts.append("Sofascore Stats")
     used_lbl = " + ".join(parts) if parts else "Roster ESPN"
 
-    if out:
-        cache_set(ck, {"players": out, "source_lbl": used_lbl, "sofa_lineup": sofa_lineup})
-    return out, used_lbl, sofa_lineup
+    if out or team_logs:
+        cache_set(ck, {"players": out, "source_lbl": used_lbl, "sofa_lineup": sofa_lineup, "team_logs": team_logs})
+    return out, used_lbl, sofa_lineup, team_logs
+
+
+def build_team_stats_projection(
+    h_logs: list, a_logs: list, h_tier: str, a_tier: str,
+    xg_h: float, xg_a: float, league_id: int, referee: dict
+):
+    """Calcola proiezioni REALI di squadra (Tiri, Tiri in porta, Parate, Falli, Fuorigioco, Corner, Cartellini + 1X2 Falli)."""
+    metrics = ("goals", "shots", "sot", "saves", "fouls", "offsides", "corners", "yellows")
+    ref_factor = referee.get("factor", 1.0)
+    league_y_prior = LEAGUE_AVG_YELLOWS.get(league_id, 4.30) / 2.0
+
+    def summarize_logs(logs: list, prefer_venue: str = None, target_tier: str = None):
+        chosen = logs
+        if prefer_venue:
+            v_only = [g for g in logs if g.get("venue") == prefer_venue]
+            if len(v_only) >= 2:
+                chosen = v_only
+        if target_tier:
+            t_only = [g for g in chosen if g.get("opp_tier") == target_tier]
+            if len(t_only) >= 2:
+                chosen = t_only
+
+        n = len(chosen)
+        f_avg, a_avg = {}, {}
+        for m in metrics:
+            prior = league_y_prior if m == "yellows" else TEAM_STAT_PRIORS[m]
+            f_vals = [g["for"].get(m, 0.0) for g in chosen if g["for"].get(m, 0.0) > 0 or m in ("goals", "offsides", "yellows")]
+            a_vals = [g["against"].get(m, 0.0) for g in chosen if g["against"].get(m, 0.0) > 0 or m in ("goals", "offsides", "yellows")]
+            f_avg[m] = bayesian_smooth(sum(f_vals), len(f_vals), prior, k=2.5)
+            a_avg[m] = bayesian_smooth(sum(a_vals), len(a_vals), prior, k=2.5)
+        return {"n": n, "for": f_avg, "against": a_avg}
+
+    h_all = summarize_logs(h_logs, prefer_venue="home")
+    a_all = summarize_logs(a_logs, prefer_venue="away")
+    h_auto = summarize_logs(h_logs, prefer_venue="home", target_tier=a_tier)
+    a_auto = summarize_logs(a_logs, prefer_venue="away", target_tier=h_tier)
+
+    def blend_pair(hs, as_):
+        out_h, out_a = {}, {}
+        for m in metrics:
+            if m == "goals":
+                # Fonde gli xG Bayes+Elo con la media reale recente dai boxscore ESPN
+                g_h = (hs["for"]["goals"] + as_["against"]["goals"]) / 2.0 if (hs["n"] > 0 and as_["n"] > 0) else xg_h
+                g_a = (as_["for"]["goals"] + hs["against"]["goals"]) / 2.0 if (hs["n"] > 0 and as_["n"] > 0) else xg_a
+                out_h[m] = round(0.65 * xg_h + 0.35 * g_h, 2)
+                out_a[m] = round(0.65 * xg_a + 0.35 * g_a, 2)
+            elif m == "yellows":
+                out_h[m] = round(((hs["for"][m] + as_["against"][m]) / 2.0) * ref_factor, 2)
+                out_a[m] = round(((as_["for"][m] + hs["against"][m]) / 2.0) * ref_factor, 2)
+            else:
+                out_h[m] = round((hs["for"][m] + as_["against"][m]) / 2.0, 2)
+                out_a[m] = round((as_["for"][m] + hs["against"][m]) / 2.0, 2)
+
+        # Calcolo 1X2 Falli Commessi via differenza di due Poisson indipendenti (approssimazione Skellam)
+        fh, fa = max(out_h["fouls"], 2.0), max(out_a["fouls"], 2.0)
+        sd = math.sqrt(fh + fa)
+        # P(H > A) = 1 - Phi((0.5 - (fh - fa)) / sd), P(A > H) = Phi((-0.5 - (fh - fa)) / sd)
+        phi = lambda z: 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+        p_home = round((1.0 - phi((0.5 - (fh - fa)) / sd)) * 100.0, 1)
+        p_away = round(phi((-0.5 - (fh - fa)) / sd) * 100.0, 1)
+        p_draw = round(max(0.0, 100.0 - p_home - p_away), 1)
+        diff = round(fh - fa, 2)
+
+        return {
+            "home": out_h,
+            "away": out_a,
+            "sample_home": hs["n"],
+            "sample_away": as_["n"],
+            "fouls_1x2": {
+                "p1": p_home, "px": p_draw, "p2": p_away, "diff": diff,
+                "pick": "1" if diff >= 1.5 else ("2" if diff <= -1.5 else "EQUILIBRATA"),
+            },
+        }
+
+    return {
+        "real_data": (len(h_logs) > 0 or len(a_logs) > 0),
+        "overall": blend_pair(h_all, a_all),
+        "auto_tier": blend_pair(h_auto, a_auto),
+        "home_logs": h_logs,
+        "away_logs": a_logs,
+    }
 
 
 def scrape_online_probable_names(team_name: str, league_id: int):
@@ -1548,10 +2332,11 @@ def assign_tactical_slots(starters: list):
     return outfield
 
 
-def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, xg_h: float, xg_a: float, referee: dict):
+def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, xg_h: float, xg_a: float, referee: dict, league_id: int = 0):
     h_out = assign_tactical_slots(h_xi)
     a_out = assign_tactical_slots(a_xi)
     ref_factor = referee.get("factor", 1.0)
+    league_card_mult = 1.12 if league_id == 203 else 1.00
     results = []
 
     def analyze_side(players, opponents, team_name, opp_team, side, own_xg, opp_xg):
@@ -1580,14 +2365,14 @@ def build_card_analysis(home_name: str, away_name: str, h_xi: list, a_xi: list, 
                 else:
                     matchup_boost = 0.06 * opp["fouls_avg"] + 0.04 * opp["cards_avg"]
                 pressure = 1.0 + max(-0.12, min(0.18, (opp_xg - own_xg) * 0.10))
-                raw_lam = max(0.05, (base_lam + matchup_boost) * pressure)
+                raw_lam = max(0.05, (base_lam + matchup_boost) * pressure * league_card_mult)
                 lam = raw_lam * ref_factor
-                risk_pct = round(min(72.0, max(6.0, (1.0 - math.exp(-lam)) * 100.0)), 1)
-                base_risk_pct = round(min(70.0, max(6.0, (1.0 - math.exp(-raw_lam)) * 100.0)), 1)
+                risk_pct = round(min(74.0, max(6.0, (1.0 - math.exp(-lam)) * 100.0)), 1)
+                base_risk_pct = round(min(72.0, max(6.0, (1.0 - math.exp(-raw_lam)) * 100.0)), 1)
             else:
                 role_base = {"D": 21.0, "C": 23.0, "A": 13.0}.get(p["role"], 16.0)
-                base_risk_pct = round(min(40.0, role_base + max(-3.0, min(6.0, (opp_xg - own_xg) * 4.0))), 1)
-                risk_pct = round(min(52.0, max(7.0, base_risk_pct * ref_factor)), 1)
+                base_risk_pct = round(min(44.0, (role_base + max(-3.0, min(6.0, (opp_xg - own_xg) * 4.0))) * league_card_mult), 1)
+                risk_pct = round(min(55.0, max(7.0, base_risk_pct * ref_factor)), 1)
 
             risk_level = "ALTO" if risk_pct >= 29.0 else ("MEDIO" if risk_pct >= 18.0 else "BASSO")
             fair_odds = round(100.0 / max(risk_pct, 1.0), 2)
@@ -1683,17 +2468,10 @@ def build_scorers_analysis(
     a_cands = pick_offensive(a_out)
 
     ex_map = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {}
-        for p in h_cands:
-            futs[ex.submit(check_player_is_ex, p["name"], away_name, p.get("sofa_id"))] = (p["name"], "home")
-        for p in a_cands:
-            futs[ex.submit(check_player_is_ex, p["name"], home_name, p.get("sofa_id"))] = (p["name"], "away")
-        for f, key in futs.items():
-            try:
-                ex_map[key] = bool(f.result())
-            except Exception:
-                ex_map[key] = False
+    for p in h_cands:
+        ex_map[(p["name"], "home")] = check_player_is_ex(p["name"], away_name, p.get("sofa_id"))
+    for p in a_cands:
+        ex_map[(p["name"], "away")] = check_player_is_ex(p["name"], home_name, p.get("sofa_id"))
 
     scorers = []
 
@@ -1833,7 +2611,7 @@ def build_player_delays(home_name: str, away_name: str, h_xi: list, a_xi: list):
     return items[:24]
 
 
-# --- 7. ENDPOINT API ---
+# --- 7. ENDPOINT API CALCIO ---
 @app.get("/")
 def serve_frontend():
     return FileResponse(INDEX_PATH, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
@@ -1857,39 +2635,46 @@ def api_referees():
 
 @app.get("/api/football/upcoming")
 def api_football_upcoming():
-    conn = sqlite3.connect(DB_PATH)
-    tiers = compute_league_tiers(conn)
+    elo_data = load_clubelo_ratings()
+    conn = _db_conn()
+    hist_rows, tiers, tiers_norm = load_history_context(conn)
     rows = conn.execute(
         "SELECT fixture_id, league_id, league_name, date, home_team, away_team, status, home_id, away_id FROM v2_football_upcoming ORDER BY date ASC"
     ).fetchall()
+    conn.close()
 
     matches = []
     for r in rows:
         fid, lid, lname, dt, h_name, a_name, st, hid, aid = r
-        h_splits = get_venue_splits(conn, h_name, "home", tiers)
-        a_splits = get_venue_splits(conn, a_name, "away", tiers)
-        xg_h = round((h_splits["Tutte"]["gf"] + a_splits["Tutte"]["ga"]) / 2, 2)
-        xg_a = round((a_splits["Tutte"]["gf"] + h_splits["Tutte"]["ga"]) / 2, 2)
+        h_tier, h_elo = compute_auto_tier(h_name, lid, elo_data, tiers, tiers_norm)
+        a_tier, a_elo = compute_auto_tier(a_name, lid, elo_data, tiers, tiers_norm)
+        h_splits = get_venue_splits_from_rows(hist_rows, h_name, "home", lid, elo_data, tiers, tiers_norm)
+        a_splits = get_venue_splits_from_rows(hist_rows, a_name, "away", lid, elo_data, tiers, tiers_norm)
+        xg_h, xg_a = compute_match_xg(h_splits["Tutte"], a_splits["Tutte"], h_elo, a_elo, lid)
+
         matches.append({
-            "id": fid, "league_id": lid, "league_name": lname, "date": dt, "status": st,
+            "id": fid, "league_id": lid, "league_name": lname, "is_cup": lid in CUP_LEAGUE_IDS,
+            "date": dt, "status": st,
             "home": h_name, "away": a_name, "home_id": hid, "away_id": aid,
-            "home_tier": tiers.get(h_name, "Medie"), "away_tier": tiers.get(a_name, "Medie"),
+            "home_tier": h_tier, "away_tier": a_tier,
+            "home_elo": round(h_elo), "away_elo": round(a_elo),
+            "recommended_tiers": {"home_vs": [a_tier], "away_vs": [h_tier]},
             "xg_home": xg_h, "xg_away": xg_a,
             "sample_home": h_splits["Tutte"]["n"], "sample_away": a_splits["Tutte"]["n"],
             "splits": {"home": h_splits, "away": a_splits},
         })
-    conn.close()
     return {"matches": matches}
 
 
 @app.get("/api/football/match/{fixture_id}/details")
 def api_football_match_details(fixture_id: str):
-    ck = f"match_details_v9_{fixture_id}"
-    cached = cache_get(ck, 10800)
+    ck = f"match_details_v12_{fixture_id}"
+    cached = cache_get(ck, 7200)
     if cached is not None:
         return cached
 
-    conn = sqlite3.connect(DB_PATH)
+    elo_data = load_clubelo_ratings()
+    conn = _db_conn()
     row = conn.execute(
         """
         SELECT league_id, league_name, date, home_team, away_team, home_id, away_id,
@@ -1903,23 +2688,24 @@ def api_football_match_details(fixture_id: str):
         return {"error": "not_found", "home_starters": [], "away_starters": [], "delays": [], "card_analysis": [], "scorers": {"candidates": []}}
 
     lid, lname, dt_iso, h_name, a_name, hid, aid, espn_ev_id, espn_h_id, espn_a_id, fd_ref = row
-    tiers = compute_league_tiers(conn)
-    h_sp = get_venue_splits(conn, h_name, "home", tiers)["Tutte"]
-    a_sp = get_venue_splits(conn, a_name, "away", tiers)["Tutte"]
-    xg_h = round((h_sp["gf"] + a_sp["ga"]) / 2, 2)
-    xg_a = round((a_sp["gf"] + h_sp["ga"]) / 2, 2)
-    h_tier = tiers.get(h_name, "Medie")
-    a_tier = tiers.get(a_name, "Medie")
+    hist_rows, tiers, tiers_norm = load_history_context(conn)
     conn.close()
 
-    if not fd_ref:
-        fd_ref = find_referee_from_open_apis(fixture_id, lid, dt_iso, h_name, a_name, espn_ev_id)
+    h_tier, h_elo = compute_auto_tier(h_name, lid, elo_data, tiers, tiers_norm)
+    a_tier, a_elo = compute_auto_tier(a_name, lid, elo_data, tiers, tiers_norm)
+    h_sp = get_venue_splits_from_rows(hist_rows, h_name, "home", lid, elo_data, tiers, tiers_norm)["Tutte"]
+    a_sp = get_venue_splits_from_rows(hist_rows, a_name, "away", lid, elo_data, tiers, tiers_norm)["Tutte"]
+    xg_h, xg_a = compute_match_xg(h_sp, a_sp, h_elo, a_elo, lid)
 
     sofa_ev = find_sofascore_event(dt_iso, h_name, a_name)
+    if not fd_ref:
+        fd_ref = find_referee_from_open_apis(fixture_id, lid, dt_iso, h_name, a_name, espn_ev_id)
     referee = get_referee_profile(lid, lname, sofa_ev, fd_ref, espn_ev_id)
 
     def load_side(team_name, fd_id, known_espn_id, side):
-        roster, espn_lbl, sofa_lineup = get_team_player_analytics(team_name, lid, known_espn_id, sofa_ev, side)
+        roster, espn_lbl, sofa_lineup, team_logs = get_team_player_analytics(
+            team_name, lid, known_espn_id, sofa_ev, side, elo_data, tiers, tiers_norm,
+        )
 
         if not roster and fd_id and FOOTBALL_DATA_TOKEN:
             try:
@@ -1952,15 +2738,16 @@ def api_football_match_details(fixture_id: str):
             src_label = f"Titolari Recenti + {espn_lbl}"
         else:
             src_label = "Rosa Ufficiale (Football-Data)"
-        return xi, src_label
+        return xi, src_label, team_logs
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_h = ex.submit(load_side, h_name, hid, espn_h_id, "home")
         f_a = ex.submit(load_side, a_name, aid, espn_a_id, "away")
-        h_xi, h_src = f_h.result()
-        a_xi, a_src = f_a.result()
+        h_xi, h_src, h_logs = f_h.result()
+        a_xi, a_src, a_logs = f_a.result()
 
-    card_analysis = build_card_analysis(h_name, a_name, h_xi, a_xi, xg_h, xg_a, referee)
+    team_stats = build_team_stats_projection(h_logs, a_logs, h_tier, a_tier, xg_h, xg_a, lid, referee)
+    card_analysis = build_card_analysis(h_name, a_name, h_xi, a_xi, xg_h, xg_a, referee, lid)
     scorers = build_scorers_analysis(h_name, a_name, h_xi, a_xi, xg_h, xg_a, h_sp["ga"], a_sp["ga"], h_tier, a_tier)
     player_delays = build_player_delays(h_name, a_name, h_xi, a_xi)
 
@@ -1970,6 +2757,9 @@ def api_football_match_details(fixture_id: str):
         "source_away": a_src,
         "home_team": h_name,
         "away_team": a_name,
+        "elo": {"home": round(h_elo), "away": round(a_elo), "home_tier": h_tier, "away_tier": a_tier},
+        "recommended_tiers": {"home_vs": [a_tier], "away_vs": [h_tier]},
+        "team_stats": team_stats,
         "referee": referee,
         "home_starters": h_xi,
         "away_starters": a_xi,
@@ -1978,208 +2768,19 @@ def api_football_match_details(fixture_id: str):
         "delays": player_delays,
     }
     if h_xi or a_xi:
-        cache_set(ck, payload)
+        if referee.get("assigned"):
+            cache_set(ck, payload)
     return payload
-
-
-# --- 8. NBA REALE ---
-def get_nba_team_stats(team_id: str):
-    ck = f"nba_tstats_{team_id}"
-    cached = cache_get(ck, 43200)
-    if cached is not None:
-        return cached
-    stats = {"ppg": 113.5, "rpg": 43.8, "apg": 26.0, "tpm": 13.2}
-    try:
-        r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/statistics", headers=HEADERS, timeout=7)
-        if r.status_code == 200:
-            cats = r.json().get("results", {}).get("stats", {}).get("categories", [])
-            m = {}
-            for cat in cats:
-                for st in cat.get("stats", []):
-                    m[st.get("name")] = _to_float(st.get("value"))
-            if m.get("avgPoints"):
-                stats = {
-                    "ppg": round(m.get("avgPoints", 113.5), 1),
-                    "rpg": round(m.get("avgRebounds", 43.8), 1),
-                    "apg": round(m.get("avgAssists", 26.0), 1),
-                    "tpm": round(m.get("avgThreePointFieldGoalsMade", 13.2), 1),
-                }
-                cache_set(ck, stats)
-    except Exception:
-        pass
-    return stats
-
-
-@app.get("/api/nba/today")
-def api_nba_today():
-    cached = cache_get("nba_board_v2", 600)
-    if cached is not None:
-        return cached
-
-    dates = [(datetime.now() + timedelta(days=d)).strftime("%Y%m%d") for d in (0, 1, 2)]
-    matches, seen = [], set()
-
-    def pull_dates(dlist, allow_finished=False):
-        for d in dlist:
-            try:
-                r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={d}", headers=HEADERS, timeout=8)
-                if r.status_code != 200:
-                    continue
-                for ev in r.json().get("events", []):
-                    gid = str(ev["id"])
-                    if gid in seen:
-                        continue
-                    comp = ev["competitions"][0]
-                    state = comp["status"]["type"]["state"]
-                    if state == "post" and not allow_finished:
-                        continue
-                    seen.add(gid)
-                    home = next(t for t in comp["competitors"] if t["homeAway"] == "home")
-                    away = next(t for t in comp["competitors"] if t["homeAway"] == "away")
-                    h_id, a_id = str(home["team"]["id"]), str(away["team"]["id"])
-                    h_st, a_st = get_nba_team_stats(h_id), get_nba_team_stats(a_id)
-                    h_rec = (home.get("records") or [{}])[0].get("summary", "-")
-                    a_rec = (away.get("records") or [{}])[0].get("summary", "-")
-                    exp_h, exp_a = round(h_st["ppg"] + 1.4, 1), round(a_st["ppg"] - 1.2, 1)
-                    dt_it = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone().strftime("%d/%m %H:%M")
-
-                    matches.append({
-                        "game_id": gid,
-                        "status": comp["status"]["type"].get("shortDetail") if state != "pre" else dt_it,
-                        "live": state == "in", "finished": state == "post",
-                        "home": home["team"]["shortDisplayName"], "away": away["team"]["shortDisplayName"],
-                        "home_abbr": home["team"].get("abbreviation", "HOM"), "away_abbr": away["team"].get("abbreviation", "AWY"),
-                        "home_id": h_id, "away_id": a_id,
-                        "home_record": h_rec, "away_record": a_rec,
-                        "home_score": int(home.get("score") or 0), "away_score": int(away.get("score") or 0),
-                        "home_stats": h_st, "away_stats": a_st,
-                        "expected": {"home_pts": exp_h, "away_pts": exp_a, "total": round(exp_h + exp_a, 1), "spread": round(exp_h - exp_a, 1)},
-                    })
-            except Exception as e:
-                print(f"[!] Errore NBA {d}: {e}")
-
-    pull_dates(dates, allow_finished=False)
-    note = "Partite NBA in programma (stanotte e prossimi 2 giorni)"
-    if not matches:
-        pull_dates([(datetime.now() - timedelta(days=1)).strftime("%Y%m%d")], allow_finished=True)
-        note = "Giorno di pausa NBA: mostrati gli ultimi risultati conclusi"
-
-    res = {"note": note, "matches": matches[:12]}
-    if matches:
-        cache_set("nba_board_v2", res)
-    return res
-
-
-@app.get("/api/nba/match/{game_id}/details")
-def api_nba_match_details(game_id: str):
-    ck = f"nba_match_det_{game_id}"
-    cached = cache_get(ck, 3600)
-    if cached is not None:
-        return cached
-
-    injuries, leaders = [], []
-    try:
-        r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={game_id}", headers=HEADERS, timeout=8)
-        if r.status_code == 200:
-            data = r.json()
-            for blk in data.get("injuries", []):
-                tname = blk.get("team", {}).get("shortDisplayName", "")
-                for inj in blk.get("injuries", []):
-                    ath = inj.get("athlete", {})
-                    injuries.append({
-                        "team": tname, "player": ath.get("displayName", ""),
-                        "status": inj.get("status", "Out"), "detail": (inj.get("details") or {}).get("type", ""),
-                    })
-            for blk in data.get("leaders", []):
-                tname = blk.get("team", {}).get("shortDisplayName", "")
-                for lcat in blk.get("leaders", []):
-                    cat_name = lcat.get("displayName", "")
-                    for entry in lcat.get("leaders", [])[:2]:
-                        ath = entry.get("athlete", {})
-                        leaders.append({
-                            "team": tname, "player": ath.get("displayName", ""),
-                            "pos": (ath.get("position") or {}).get("abbreviation", ""),
-                            "category": cat_name, "value": entry.get("displayValue", ""),
-                        })
-    except Exception as e:
-        print(f"[!] Errore NBA details {game_id}: {e}")
-
-    res = {"game_id": game_id, "leaders": leaders, "injuries": injuries[:12]}
-    cache_set(ck, res)
-    return res
-
-
-# --- 9. TENNIS ATP TOP 100 ---
-@app.get("/api/tennis/today")
-def api_tennis_today():
-    cached = cache_get("tennis_board_v2", 1800)
-    if cached is not None:
-        return cached
-
-    matches, off_season = [], False
-    try:
-        r = requests.get("https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard", headers=HEADERS, timeout=8)
-        if r.status_code == 200:
-            for ev in r.json().get("events", []):
-                tourney = ev.get("name", "ATP Tour")
-                for grp in ev.get("groupings", []):
-                    for comp in grp.get("competitions", []):
-                        st = comp["status"]["type"]["state"]
-                        pls = comp.get("competitors", [])
-                        if len(pls) < 2:
-                            continue
-                        matches.append({
-                            "id": str(comp.get("id")), "tournament": tourney, "surface": "Cemento",
-                            "status": comp["status"]["type"].get("shortDetail", "ATP"),
-                            "live": st == "in", "finished": st == "post",
-                            "p1": (pls[0].get("athlete") or {}).get("displayName", "Player 1"),
-                            "p2": (pls[1].get("athlete") or {}).get("displayName", "Player 2"),
-                        })
-    except Exception:
-        pass
-
-    if not matches:
-        off_season = True
-        for back in (2, 4, 6, 8):
-            d = (datetime.now() - timedelta(days=back)).strftime("%Y%m%d")
-            try:
-                r = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard?dates={d}", headers=HEADERS, timeout=6)
-                if r.status_code == 200:
-                    for ev in r.json().get("events", []):
-                        tourney = ev.get("name", "ATP Tour")
-                        for grp in ev.get("groupings", []):
-                            for comp in grp.get("competitions", []):
-                                pls = comp.get("competitors", [])
-                                if len(pls) < 2:
-                                    continue
-                                p1 = (pls[0].get("athlete") or {}).get("displayName", "")
-                                p2 = (pls[1].get("athlete") or {}).get("displayName", "")
-                                if p1 and p2:
-                                    matches.append({
-                                        "id": str(comp.get("id")), "tournament": tourney, "surface": "Cemento",
-                                        "status": "Concluso", "live": False, "finished": True, "p1": p1, "p2": p2,
-                                    })
-                    if matches:
-                        break
-            except Exception:
-                pass
-
-    msg = (
-        "Circuito ATP Top 100 in pausa stagionale: usa il Simulatore Testa a Testa Top 100 qui sotto."
-        if off_season else "Match ATP Top 100 attivi"
-    )
-    res = {"off_season": off_season, "status_msg": msg, "matches": matches[:10], "top_players": ATP_TOP_PLAYERS}
-    cache_set("tennis_board_v2", res)
-    return res
 
 
 # --- AVVIO PROTETTO ANTI-429 ---
 init_db()
-if not cache_get("last_sync_v9_done", 1800):
+load_clubelo_ratings()
+if not cache_get("last_sync_v12_done", 1800):
     sync_football_data(force=True)
-    cache_set("last_sync_v9_done", {"ts": time.time()})
+    cache_set("last_sync_v12_done", {"ts": time.time()})
 else:
-    print("[i] Dati calcio già aggiornati di recente. Avvio rapido anti-429.")
+    print("[i] Dati calcio v12 già aggiornati di recente. Avvio rapido anti-429.")
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(sync_football_data, "cron", hour=7, minute=0)
