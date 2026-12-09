@@ -10,11 +10,7 @@ A local, mobile-first web platform for sports statistical analysis (**Football**
   * **Tactical Card Analysis & Referee Impact:** maps probable starters by pitch zone and direct matchup (e.g., Left-Back vs. Right-Winger, Defensive Midfielder vs. Attacking Midfielder), combining fouls committed, fouls drawn, yellow card averages, and referee strictness (with quick referee search and live recalculation).
   * **Goalscorer Analysis:** evaluates offensive starters using recent form, shots on target volume, opponent defensive solidity, opposing goalkeeper performance, and automatic **Former Club ("Ex-Player")** detection.
   * **Real Player Streaks & Delays:** computes consecutive match streaks without a specific event (yellow cards, fouls, shots, goals) directly from match boxscores.
-* **NBA**
-  * Live and upcoming schedule, team averages (PPG, RPG, APG, 3PM), 10,000× score/spread/Over-Under simulation, seasonal player leaders (Player Props), and injury reports.
-* **ATP Top 100 Tennis**
-  * Live/recent official ATP matches plus a head-to-head **10,000× Match Simulator** across **Hard, Clay, and Grass** surfaces using surface-specific Elo ratings and EV+ odds checks.
-
+ 
 ---
 
 
